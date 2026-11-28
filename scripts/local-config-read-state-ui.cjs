@@ -119,6 +119,37 @@ async function verifyLocalConfigReadState(browser, url, output, errors, fixture)
     }, { label, reject });
     await readDone(page, label);
   };
+  // Observe the real disabled control across two paint opportunities. Do not
+  // simulate blur: Chromium can move its focus to BODY during this interval.
+  const rememberRetry = ui => ui.retry.evaluate(el => { window.__localConfigRead.retryNode = el; });
+  const focusState = (page, label, phase) => page.evaluate(({ label, phase }) => {
+    const s = window.__localConfigRead, retry = s.retryNode, active = document.activeElement;
+    const matches = [...document.querySelectorAll('button')].filter(el => el.textContent.trim() === '重试读取本地配置');
+    const currentRetry = matches.length === 1 ? matches[0] : null;
+    const query = document.querySelector('[aria-label="检索输入"]');
+    const notice = currentRetry?.closest('[role="alert"],[role="status"]');
+    return { label, phase, pending: Boolean(s.pending[label]), role: notice?.getAttribute('role') || null,
+      active: { tag: active?.tagName || null, id: active?.id || '',
+        label: active?.getAttribute('aria-label') || (active?.tagName === 'BUTTON' ? active.textContent.trim() : null) },
+      retryMatches: matches.length, retryConnected: Boolean(retry?.isConnected), sameRetry: Boolean(retry) && currentRetry === retry,
+      retryDisabled: Boolean(retry?.disabled), retryFocused: Boolean(retry) && active === retry,
+      activeTabFocused: Boolean(active) && active === document.querySelector('.local-tab.active'),
+      queryConnected: Boolean(s.queryNode?.isConnected), sameQuery: Boolean(s.queryNode) && query === s.queryNode,
+      queryFocused: Boolean(s.queryNode) && active === s.queryNode };
+  }, { label, phase });
+  const heldRetryFrames = async (page, label) => {
+    const frames = [];
+    for (let frame = 1; frame <= 2; frame++) {
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+      const state = await focusState(page, label, 'held-disabled-' + frame);
+      assert.equal(state.pending, true, label + ': read must stay pending through both frames');
+      assert.equal(state.role, 'status'); assert.equal(state.retryMatches, 1);
+      assert.equal(state.retryConnected, true); assert.equal(state.sameRetry, true);
+      assert.equal(state.retryDisabled, true, label + ': same retry must stay disabled through both frames');
+      frames.push(state);
+    }
+    return frames;
+  };
   const backing = (page, enabled) => page.evaluate(enabled => { window.__fixtureConfig.local_models.enabled = enabled; }, enabled);
   const changed = page => page.evaluate(() => {
     // The shell consumes detail directly. The LocalModels page currently rereads;
@@ -206,20 +237,39 @@ async function verifyLocalConfigReadState(browser, url, output, errors, fixture)
       assert.equal(await ui.local.count(), 0); assert.equal(await ui.retry.isEnabled(), true);
       result.checks.push('settled cold failure exposes its error and readonly retry; no perpetual loading/default cfg');
       await page.setViewportSize({ width: 390, height: 844 }); await shoot(page, 'cold-error-light-390');
-      await queue(page, 'cold-retry-fails');
+      result.focusEvidence = [];
+      await queue(page, 'cold-retry-fails'); await rememberRetry(ui);
       await ui.retry.focus(); await ui.retry.press('Enter'); await held(page, 'cold-retry-fails');
       assert.equal(await ui.retry.isDisabled(), true);
+      const failedFrames = await heldRetryFrames(page, 'cold-retry-fails');
       await release(page, 'cold-retry-fails', true);
+      await page.waitForFunction(() => {
+        const retry = window.__localConfigRead.retryNode;
+        return retry?.isConnected && !retry.disabled && retry === document.activeElement;
+      });
       assert.equal(await ui.retry.isEnabled(), true);
       assert.equal(await ui.retry.evaluate(el => el === document.activeElement), true, 'keyboard retry failure must retain a reachable focused retry');
+      const failedFocus = await focusState(page, 'cold-retry-fails', 'settled-error');
+      assert.equal(failedFocus.pending, false); assert.equal(failedFocus.role, 'alert');
+      assert.equal(failedFocus.sameRetry, true); assert.equal(failedFocus.retryConnected, true);
+      assert.equal(failedFocus.retryDisabled, false); assert.equal(failedFocus.retryFocused, true);
+      result.focusEvidence.push({ label: 'cold-retry-fails', outcome: 'error', heldFrames: failedFrames, settled: failedFocus });
       result.checks.push('keyboard retry that fails again returns focus to its enabled retry button');
-      await backing(page, false); await queue(page, 'cold-retry');
+      await backing(page, false); await queue(page, 'cold-retry'); await rememberRetry(ui);
       const before = (await stats(page)).reads.length;
       await ui.retry.focus(); await ui.retry.press('Enter'); await held(page, 'cold-retry');
       assert.equal(await ui.retry.isDisabled(), true); await ui.loading.waitFor();
+      const successFrames = await heldRetryFrames(page, 'cold-retry');
       await ui.retry.evaluate(el => { el.click(); el.click(); }); await flush(page);
       assert.equal((await stats(page)).reads.length, before + 1); await noEffects(page);
       await release(page, 'cold-retry'); await ui.local.waitFor();
+      await page.waitForFunction(() => document.activeElement === document.querySelector('.local-tab.active'));
+      const successFocus = await focusState(page, 'cold-retry', 'settled-ready');
+      assert.equal(successFocus.pending, false); assert.equal(successFocus.role, null);
+      assert.equal(successFocus.retryMatches, 0); assert.equal(successFocus.retryConnected, false);
+      assert.equal(successFocus.activeTabFocused, true);
+      result.focusEvidence.push({ label: 'cold-retry', outcome: 'ready', heldFrames: successFrames, settled: successFocus });
+      result.checks.push('keyboard retry success after two disabled frames restores focus to the active local tab without extra focus input');
       assert.equal(await ui.local.isChecked(), false); assert.equal(await ui.local.isEnabled(), true);
       assert.equal(await ui.retry.count(), 0); assert.equal(await page.getByRole('alert').filter({ hasText: failure }).count(), 0);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -255,15 +305,54 @@ async function verifyLocalConfigReadState(browser, url, output, errors, fixture)
         draftColor: getComputedStyle(el).color, background: getComputedStyle(el).backgroundColor }));
       await shoot(page, 'warm-search-retained-dark-390');
       result.checks.push('warm parent failure preserves Search node, active tab, draft and focus with labelled stale parent state; independent Search settings remain usable');
-      await queue(page, 'warm-retry'); await ui.retry.click(); await held(page, 'warm-retry');
+      result.focusEvidence = [];
+      await queue(page, 'warm-retry-fails'); await rememberRetry(ui);
+      await ui.retry.focus(); await ui.retry.press('Enter'); await held(page, 'warm-retry-fails');
       assert.equal(await ui.retry.isDisabled(), true); await ui.loading.waitFor();
+      const failedFrames = await heldRetryFrames(page, 'warm-retry-fails');
+      const failedEdit = 'owned Search edit survives a failed parent retry'; await ui.input.fill(failedEdit);
+      const failedUserMoved = await focusState(page, 'warm-retry-fails', 'user-moved-to-search');
+      assert.equal(failedUserMoved.pending, true); assert.equal(failedUserMoved.retryDisabled, true);
+      assert.equal(failedUserMoved.sameQuery, true); assert.equal(failedUserMoved.queryFocused, true);
+      await release(page, 'warm-retry-fails', true);
+      const retryAlert = page.getByRole('alert').filter({ hasText: 'owned stale local config failure: warm-retry-fails' });
+      assert.equal(await retryAlert.count(), 1); assert.equal(await ui.retry.isEnabled(), true);
+      assert.equal(await ui.input.inputValue(), failedEdit);
+      assert.equal(await ui.input.evaluate(el => el === window.__localConfigRead.queryNode && el === document.activeElement), true);
+      assert.match(await page.locator('.local-tab.active').innerText(), /联网搜索/);
+      assert.equal(await ui.search.isEnabled(), true);
+      assert.equal(await page.getByRole('checkbox', { name: '启用联网搜索', exact: true }).isEnabled(), true);
+      assert.equal((await stats(page)).searchReads, searchReads); await noEffects(page);
+      const failedFocus = await focusState(page, 'warm-retry-fails', 'settled-error');
+      assert.equal(failedFocus.pending, false); assert.equal(failedFocus.role, 'alert');
+      assert.equal(failedFocus.sameRetry, true); assert.equal(failedFocus.retryConnected, true);
+      assert.equal(failedFocus.retryDisabled, false); assert.equal(failedFocus.retryFocused, false);
+      assert.equal(failedFocus.sameQuery, true); assert.equal(failedFocus.queryConnected, true);
+      assert.equal(failedFocus.queryFocused, true);
+      result.focusEvidence.push({ label: 'warm-retry-fails', outcome: 'error', heldFrames: failedFrames,
+        userMoved: failedUserMoved, settled: failedFocus });
+      result.checks.push('failed parent retry does not steal focus after the user returns to and edits the same Search draft while the retry is disabled');
+      await queue(page, 'warm-retry'); await rememberRetry(ui); await ui.retry.click(); await held(page, 'warm-retry');
+      assert.equal(await ui.retry.isDisabled(), true); await ui.loading.waitFor();
+      const successFrames = await heldRetryFrames(page, 'warm-retry');
       const edited = 'owned newer Search draft edited during parent retry'; await ui.input.fill(edited);
+      const successUserMoved = await focusState(page, 'warm-retry', 'user-moved-to-search');
+      assert.equal(successUserMoved.pending, true); assert.equal(successUserMoved.retryDisabled, true);
+      assert.equal(successUserMoved.sameQuery, true); assert.equal(successUserMoved.queryFocused, true);
       await release(page, 'warm-retry');
       assert.equal(await ui.input.inputValue(), edited);
       assert.equal(await ui.input.evaluate(el => el === window.__localConfigRead.queryNode && el === document.activeElement), true);
       assert.match(await page.locator('.local-tab.active').innerText(), /联网搜索/);
       assert.equal(await alert.count(), 0); assert.equal(await ui.search.isEnabled(), true);
+      assert.equal(await retryAlert.count(), 0);
       assert.equal((await stats(page)).searchReads, searchReads);
+      const successFocus = await focusState(page, 'warm-retry', 'settled-ready');
+      assert.equal(successFocus.pending, false); assert.equal(successFocus.role, null);
+      assert.equal(successFocus.retryMatches, 0); assert.equal(successFocus.retryConnected, false);
+      assert.equal(successFocus.sameQuery, true); assert.equal(successFocus.queryConnected, true);
+      assert.equal(successFocus.queryFocused, true); assert.equal(successFocus.activeTabFocused, false);
+      result.focusEvidence.push({ label: 'warm-retry', outcome: 'ready', heldFrames: successFrames,
+        userMoved: successUserMoved, settled: successFocus });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       result.checks.push('parent recovery clears only its read error; draft edits/focus and independently confirmed Search settings survive without reread/search/save');
     });

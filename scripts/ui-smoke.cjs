@@ -3226,6 +3226,12 @@ if (require.main === module) (async () => {
         console.log("UI_FOCUS_OK: client-usage-table; screenshots=" + output);
         return;
       }
+      if (focus === "stats-provider-spend") {
+        await require("./stats-provider-spend-ui.cjs").verifyStatsProviderSpend(browser, baseUrl, output, errors, fixture);
+        assert.deepEqual(errors, []);
+        console.log("UI_FOCUS_OK: stats-provider-spend; screenshots=" + output);
+        return;
+      }
       if (focus === "stats-model-spend") {
         await require("./stats-model-spend-ui.cjs").verifyStatsModelSpend(browser, baseUrl, output, errors, fixture);
         assert.deepEqual(errors, []);
@@ -3318,6 +3324,7 @@ if (require.main === module) (async () => {
     await failedSettingsContext.close();
     if (process.env.LLMGW_UI_ASSETS === "dist") {
       await require("./stats-model-spend-ui.cjs").verifyStatsModelSpend(browser, baseUrl, path.join(output, "stats-model-spend"), errors, fixture);
+      await require("./stats-provider-spend-ui.cjs").verifyStatsProviderSpend(browser, baseUrl, path.join(output, "stats-provider-spend"), errors, fixture);
       await require("./client-usage-table-ui.cjs").verifyClientUsageTable(browser, baseUrl, path.join(output, "client-usage-table"), errors, fixture);
     }
     await verifyAsyncPages(browser, errors);

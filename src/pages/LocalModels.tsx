@@ -51,6 +51,7 @@ export default function LocalModelsPage() {
   const configStateRef = useRef<"loading" | "ready" | "error">("loading");
   const savingRef = useRef(false);
   const retryFocus = useRef(false);
+  const retryButton = useRef<HTMLButtonElement | null>(null);
   const activeTab = useRef<HTMLButtonElement | null>(null);
 
   const reloadConfig = useCallback(async () => {
@@ -90,10 +91,11 @@ export default function LocalModelsPage() {
   }, [reloadConfig]);
 
   useEffect(() => {
-    if (configState !== "ready" || !retryFocus.current) return;
+    if (configState === "loading" || !retryFocus.current) return;
     retryFocus.current = false;
-    // 重试按钮移除时恢复键盘位置；用户已回到草稿则不抢焦点。
-    if (document.activeElement === document.body) activeTab.current?.focus();
+    // 重试结束后恢复键盘位置；用户已回到草稿则不抢焦点。
+    if (document.activeElement !== document.body) return;
+    (configState === "ready" ? activeTab.current : retryButton.current)?.focus();
   }, [configState]);
 
   const saveConfig = useCallback(
@@ -126,6 +128,7 @@ export default function LocalModelsPage() {
       <p>{configState === "loading" ? "正在读取配置…" : `读取本地配置失败：${configError}`}</p>
       {cfg && <p className="sub">保留上次成功读取的内容；当前配置尚未确认，恢复读取后可编辑本地运行时与智能配置。搜索设置独立读取，草稿会保留。</p>}
       <button
+        ref={retryButton}
         type="button"
         className="button ghost"
         disabled={configState === "loading" || saving}
