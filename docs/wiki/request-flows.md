@@ -509,6 +509,10 @@ ChatResult 与 TS 消费方新增可选 finish_reason、response_metadata：非�
 
 
 
+普通 Responses 的非流式容量对照仅覆盖无 `instructions`、无账号运行时的字符串 `input`：公共预演仍接收显式等价的统一 ChatRequest，原始 Responses JSON 则通过实际 `/v1/responses` 入口转换。R159 用单条 8192 字符用户消息和 `max_output_tokens=16` 对照 `context_window=1024`（预演排除、实际 HTTP 400 且上游零次）、`32768`（预演可参选、实际 HTTP 200 且上游一次）、`0`（容量未知、现有策略不据此拒绝、实际 HTTP 200 且上游一次）。未知窗口的允许结果不证明容量足够，也不等同于供应商认可的窗口。
+
+每个对照使用独立的自有 loopback、内存 SQLite 和会话，预演前后核对四表计数、十二个写入拒绝触发器覆盖下的调用、选定目标健康快照及零上游调用；四表是 `sessions`、`session_messages`、`requests`、`usage_daily`。实际发送后另核对 Responses 完成形状、文本以及上游物理模型、消息、输出上限和非流式属性与本次预演投影一致。写入保护只适用于该次预演及这四张表，不扩展为全库无副作用；实际发送仍可按原流程保存会话和请求。本地测试不覆盖 `instructions` 的严格完整历史、Responses 原生 item／工具／媒体、远程压缩、流式、账号运行时或真实服务，也不改变公共预演合同。
+
 ### R5-P 普通 OpenAI Chat 的账号入站形状
 
 普通 OpenAI Chat 在转换成统一消息前，暂存内容项是否会被转换丢弃或补默认值，以及工具调用是否缺少字符串 ID 或函数名。这两个标志只供本次路由检查，不参与请求序列化、缓存键或去重指纹。

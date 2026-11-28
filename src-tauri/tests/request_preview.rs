@@ -1303,3 +1303,168 @@ async fn n2_window_ollama_streaming_preview_matches_dispatch() {
         f.finish(result).await;
     }
 }
+
+#[tokio::test]
+async fn n2_window_responses_buffered_preview_matches_dispatch() {
+    // Responses string input has an explicit common-Chat projection. Its parser
+    // is private: exercise the real ingress over HTTP and compare the captured
+    // upstream request with that projection, without exposing a new contract.
+    for (window, capacity, gate, expected_status, expected_posts) in [
+        (
+            1024,
+            "insufficient",
+            Some("context_window_insufficient"),
+            reqwest::StatusCode::BAD_REQUEST,
+            0,
+        ),
+        (32_768, "sufficient", None, reqwest::StatusCode::OK, 1),
+        // Zero is unknown capacity, not evidence that the message fits a window.
+        (0, "unknown", None, reqwest::StatusCode::OK, 1),
+    ] {
+        // Each dispatch can persist history and health; never carry that state
+        // into another window control or interpret cumulative POST counts.
+        let f = Owned::new().await;
+        let result = std::panic::AssertUnwindSafe(async {
+            let providers = repo::list_providers(f.state.db.pool()).await.unwrap();
+            let mut target = providers.iter().find(|p| p.id == "text").unwrap().clone();
+            assert!(target.enabled && target.runtime_id.is_none());
+            assert_eq!(target.models.len(), 1);
+            for mut provider in providers {
+                if provider.id != target.id {
+                    provider.enabled = false;
+                    repo::upsert_provider(f.state.db.pool(), &provider)
+                        .await
+                        .unwrap();
+                }
+            }
+            target.models[0].context_window = window;
+            repo::upsert_provider(f.state.db.pool(), &target)
+                .await
+                .unwrap();
+            f.state.reload_providers().await.unwrap();
+            {
+                let mut cfg = f.state.cfg.write();
+                cfg.smart_routing.enabled = false;
+                cfg.smart_routing.prompt_refine.enabled = false;
+                cfg.search.enabled = false;
+                cfg.failover_enabled = false;
+                cfg.compact_threshold_tokens = u32::MAX;
+                cfg.compact_keep_recent = 1_000;
+            }
+            let body = json!({
+                "model":"owned-model",
+                "input":"x".repeat(8192),
+                "stream":false,
+                "max_output_tokens":16
+            });
+            assert!(body.get("instructions").is_none());
+            let chat_shape = json!({
+                "model":body["model"],
+                "messages":[{"role":"user","content":body["input"]}],
+                "stream":body["stream"],
+                "max_tokens":body["max_output_tokens"]
+            });
+            let preview_input = input(chat_shape.clone(), None, None);
+            assert_eq!(preview_input.request.max_tokens, Some(16));
+            assert!(!preview_input.request.stream);
+            assert!(!preview_input.include_session && preview_input.session_id.is_none());
+            let before = f.counts().await;
+            assert_eq!(before, vec![0, 0, 0, 0]);
+            assert!(f.calls.lock().unwrap().is_empty());
+            let before_health =
+                serde_json::to_value(f.state.health.get("text", "text-physical")).unwrap();
+            deny_preview_writes(&f, true).await;
+            let guards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'owned_readonly_%'",
+            )
+            .fetch_one(f.state.db.pool())
+            .await
+            .unwrap();
+            assert_eq!(guards, 12);
+            let preview = f.state.preview_routing_request(preview_input).await;
+            deny_preview_writes(&f, false).await;
+            let preview = preview.unwrap();
+            assert_eq!(f.counts().await, before, "preview mutated owned SQLite");
+            assert_eq!(
+                serde_json::to_value(f.state.health.get("text", "text-physical")).unwrap(),
+                before_health,
+                "preview changed target health"
+            );
+            assert!(f.calls.lock().unwrap().is_empty(), "preview sent a POST");
+            assert_eq!(preview.mode, "offline_supplied_messages");
+            assert!(preview.context.is_none());
+            assert_eq!(preview.gate_issue, gate, "window={window}");
+            assert_eq!(preview.trimmed_messages, 0);
+            assert!(preview.estimated_prompt_tokens > 1024);
+            assert!(preview.estimated_prompt_tokens + preview.fixed_reserve_tokens < 32_768);
+            assert_eq!(preview.rows.len(), 1);
+            let row = &preview.rows[0];
+            assert_eq!(row.provider_id, "text");
+            assert_eq!(row.model, "owned-model");
+            assert_eq!(row.configured_upstream, "text-physical");
+            assert_eq!(row.exclusion_reason, gate);
+            assert_eq!(row.eligible, gate.is_none());
+            assert_eq!(row.ordinal, gate.is_none().then_some(1));
+            if gate.is_some() {
+                assert!(row.score.is_none());
+                assert!(row.breakdown.is_none());
+            }
+
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap()
+                .post(format!("{}/v1/responses", f.base))
+                .bearer_auth("owned-preview-key")
+                .header("x-session-id", format!("owned-r159-n2-responses-window-{window}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let response: Value = response.json().await.unwrap();
+            assert_eq!(status, expected_status, "window={window}: {response}");
+            let calls = f.calls.lock().unwrap();
+            assert_eq!(calls.len(), expected_posts, "window={window}");
+            if gate.is_some() {
+                assert_eq!(response["error"]["type"], "context_length_exceeded");
+            } else {
+                assert!(response.get("error").is_none());
+                assert_eq!(response["object"], "response");
+                assert_eq!(response["status"], "completed");
+                assert_eq!(response["model"], "text-physical");
+                let output = response["output"].as_array().unwrap();
+                assert_eq!(output.len(), 1);
+                assert_eq!(output[0]["type"], "message");
+                assert_eq!(output[0]["status"], "completed");
+                assert_eq!(output[0]["role"], "assistant");
+                assert_eq!(
+                    output[0]["content"],
+                    json!([{"type":"output_text","text":"owned preview reply"}])
+                );
+                assert_eq!(calls[0].0, row.provider_id);
+                assert_eq!(calls[0].1["model"], row.configured_upstream);
+                assert_eq!(calls[0].1["messages"], chat_shape["messages"]);
+                assert_eq!(calls[0].1["max_tokens"], chat_shape["max_tokens"]);
+                assert_eq!(calls[0].1["stream"], chat_shape["stream"]);
+            }
+            eprintln!(
+                concat!(
+                    "R159_N2_RESPONSES_BUFFERED window={} capacity={} preview_gate={} ",
+                    "preview_eligible={} preview_posts=0 guarded_sqlite_tables=4 ",
+                    "preview_mutations=0 target_health_unchanged=true status={} physical_posts={}"
+                ),
+                window,
+                capacity,
+                preview.gate_issue.unwrap_or("none"),
+                row.eligible,
+                status.as_u16(),
+                calls.len()
+            );
+        })
+        .catch_unwind()
+        .await;
+        f.finish(result).await;
+    }
+}
