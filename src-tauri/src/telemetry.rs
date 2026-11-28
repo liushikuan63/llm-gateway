@@ -1,34 +1,27 @@
-//! B4 第二笔：OTLP 导出层。
+//! 网关 HTTP 尝试的 OTLP/gRPC 元数据导出。
 //!
-//! ## 默认关闭是硬要求，且「关闭」必须是可证伪的
+//! `telemetry.otlp.endpoint` 为空时，[`init`] 返回 `None`，不创建 exporter、
+//! 后台处理器或 OTLP 连接。启用后由网关持有处理器，仅发布已有终态观测。
+//! `scripts/otlp-wire-test.cjs` 使用自有 collector 计数连接和 span。
 //!
-//! `telemetry.otlp.endpoint` 为空时：
-//! - **不构造 exporter**（[`init`] 直接返回 `None`，一个 OTLP 类型都不实例化）
-//! - **不起后台线程**
-//! - **不发任何网络包**
-//!
-//! 而且响应头**仍然**带 `X-Trace-Id`（那部分在 `proxy::server`，与本模块无关）——
-//! 否则「导不出」会退化成「查不到」。
-//!
-//! 这条判据必须能失败：`tests/trace.rs` 里把 endpoint 指向一个不可达地址，
-//! 断言 [`init`] 返回 `None`；把开关打开后同一个地址会真的去连。
-//!
-//! ## 导出内容不含正文
-//!
-//! 导出的是**元数据**：模型名、token 数、延迟、状态码、provider、attempt 序号、
-//! traceId。属性由 [`crate::trace::SpanRecord::attributes`] 产出，
-//! 而那个结构体**根本没有正文字段** —— 「不小心把 prompt 导出去」
-//! 在类型层面就不可能发生，不是靠代码审查拦住的。
-//!
-//! 要导正文必须走 B3 的脱敏，且单独开关（`audit.store_refined_prompt`）。
+//! 导出仅包含模型、用量、状态码、主机、provider、attempt 和 trace 等有限元数据。
+//! 请求与响应正文、凭据、完整 URL 和任意错误文本不进入 span；
+//! `audit.store_refined_prompt` 不会打开 OTLP 正文导出。
+//! HTTP/SQL 的 trace 处理独立于此开关，错误响应是否带头仍由既有入口决定。
 
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
-use opentelemetry::KeyValue;
+use opentelemetry::{
+    trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId},
+    InstrumentationScope, KeyValue,
+};
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::trace::{BatchSpanProcessor, SpanData, SpanProcessor};
 use opentelemetry_sdk::Resource;
+use sha2::{Digest, Sha256};
 
+use crate::proxy::{control_modes::WireDialect, timing::TimingTerminal};
+use crate::router::failover::AttemptRecord;
 use crate::trace::{gen_ai, SpanRecord, TelemetryConfig};
 
 /// 已经初始化过的 exporter 的地址。`None` 表示从未初始化。
@@ -45,20 +38,43 @@ pub fn initialized_endpoint() -> Option<&'static str> {
 
 /// exporter 的存活守卫。
 ///
-/// **必须被持有到进程结束。** `SdkTracerProvider` 一旦 drop，
-/// 后台的导出线程与批处理队列就一起没了 —— 表现为「配置对了但一条都收不到」，
-/// 而且不会有任何报错。
+/// 网关持有同一个处理器，在最终退出时先等待监听器与审计排空，再尽力关闭。
 pub struct TelemetryGuard {
-    provider: SdkTracerProvider,
+    processor: BatchSpanProcessor,
+    endpoint: String,
+    service_name: String,
 }
 
-impl Drop for TelemetryGuard {
-    fn drop(&mut self) {
-        // 尽力把队列里的 span 刷出去。`shutdown` 失败只记日志不 panic：
-        // 一个遥测后端的故障不该让整个进程在退出时崩掉。
-        if let Err(error) = self.provider.shutdown() {
-            tracing::warn!("OTLP exporter 关闭时出错（不影响主流程）：{error}");
+impl TelemetryGuard {
+    pub(crate) fn matches_config(&self, cfg: &TelemetryConfig) -> bool {
+        self.endpoint == cfg.otlp.endpoint.trim() && self.service_name == service_name(cfg)
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if self
+            .processor
+            .shutdown_with_timeout(Duration::from_secs(3))
+            .is_err()
+        {
+            tracing::warn!("OTLP exporter did not finish draining");
         }
+    }
+
+    pub(crate) fn publish(&self, trace_id: &str, records: &[AttemptRecord]) {
+        for (ordinal, attempt) in records.iter().enumerate() {
+            if let Some(span) = finished_http_span(trace_id, ordinal, attempt) {
+                self.processor.on_end(span);
+            }
+        }
+    }
+}
+
+fn service_name(cfg: &TelemetryConfig) -> &str {
+    let name = cfg.otlp.service_name.trim();
+    if name.is_empty() {
+        "llm-gateway"
+    } else {
+        name
     }
 }
 
@@ -73,43 +89,141 @@ pub fn init(cfg: &TelemetryConfig) -> Option<TelemetryGuard> {
     if !cfg.should_export() {
         return None;
     }
+    if tokio::runtime::Handle::try_current().is_err() {
+        tracing::warn!("OTLP exporter requires the gateway runtime");
+        return None;
+    }
 
     let endpoint = cfg.otlp.endpoint.trim().to_string();
 
-    // `with_endpoint` 接受 gRPC 与 HTTP 两种地址，由地址形态决定。
-    // 这里不替用户改写 scheme：改错了他会收到一个指向别处的 exporter，
-    // 而日志里看不出任何异常。
+    // The configured URI is for OTLP/gRPC, including plaintext HTTP/2.
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
         .with_endpoint(&endpoint)
+        .with_timeout(Duration::from_secs(2))
         .build();
 
     let exporter = match exporter {
         Ok(e) => e,
-        Err(error) => {
+        Err(_) => {
             // **不静默降级**：配置了地址却建不起来 exporter 是配置错误，
             // 要让人看见。但仍然不阻断启动 —— 遥测不该成为硬依赖。
-            tracing::error!("OTLP exporter 初始化失败，本次不导出：{error}");
+            tracing::warn!("OTLP exporter 初始化失败，本次不导出");
             return None;
         }
     };
 
-    let service_name = if cfg.otlp.service_name.trim().is_empty() {
-        "llm-gateway".to_string()
-    } else {
-        cfg.otlp.service_name.clone()
-    };
-
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(Resource::builder().with_service_name(service_name).build())
-        .build();
+    let service_name = service_name(cfg).to_owned();
+    let mut processor = BatchSpanProcessor::builder(exporter).build();
+    processor.set_resource(
+        &Resource::builder_empty()
+            .with_service_name(service_name.clone())
+            .build(),
+    );
 
     // 记录可观测点（供「关闭时没初始化」的对照断言用）
     let _ = INITIALIZED_ENDPOINT.set(endpoint.clone());
-    tracing::info!("OTLP 导出已启用，endpoint = {endpoint}");
+    tracing::info!("OTLP 导出已启用");
 
-    Some(TelemetryGuard { provider })
+    Some(TelemetryGuard {
+        processor,
+        endpoint,
+        service_name,
+    })
+}
+
+fn wire_trace_id(value: &str) -> TraceId {
+    if value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(id) = TraceId::from_hex(value) {
+            if id != TraceId::INVALID {
+                return id;
+            }
+        }
+    }
+    // Legacy X-Trace-Id remains unchanged in HTTP and SQL.
+    let hash = Sha256::digest(value.as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    if id == [0; 16] {
+        id[15] = 1;
+    }
+    TraceId::from_bytes(id)
+}
+
+fn finished_http_span(trace_id: &str, ordinal: usize, attempt: &AttemptRecord) -> Option<SpanData> {
+    let timing = attempt.timing.as_ref()?;
+    let settled = timing.snapshot()?;
+    let duration = Duration::from_millis(settled.finished_ms?);
+    let observed = timing.export_metadata()?;
+    let system = match timing.wire_modes()?.dialect {
+        WireDialect::OpenAI | WireDialect::Responses => "openai",
+        WireDialect::Anthropic => "anthropic",
+        WireDialect::Gemini => "gemini",
+        WireDialect::Ollama => "ollama",
+    };
+    let error = match settled.terminal? {
+        TimingTerminal::Completed => None,
+        TimingTerminal::Cancelled => Some("cancelled"),
+        TimingTerminal::Incomplete => Some("incomplete"),
+        TimingTerminal::Failed => Some(match observed.status {
+            Some(401 | 403) => "auth_failed",
+            Some(408) => "timeout",
+            Some(429) => "rate_limited",
+            Some(500..=599) => "upstream_5xx",
+            Some(400..=499) => "upstream_error",
+            _ => "upstream_failure",
+        }),
+    };
+    let (input_tokens, output_tokens) = match (error, observed.usage) {
+        (None, Some((input, output))) => (Some(input), Some(output)),
+        _ => (None, None),
+    };
+    let record = SpanRecord {
+        trace_id: trace_id.to_owned(),
+        attempt: u32::try_from(ordinal).ok()?,
+        system: system.into(),
+        request_model: attempt.model.clone(),
+        response_model: (error.is_none() && observed.response_model_matches)
+            .then(|| attempt.model.clone()),
+        input_tokens,
+        output_tokens,
+        server_address: observed.host,
+        error_type: error.map(str::to_owned),
+        latency_ms: settled.finished_ms,
+        status: observed.status.map(i64::from),
+    };
+    let mut attributes = attempt_attributes(&record);
+    attributes.push(KeyValue::new("llmgw.attempt", i64::from(record.attempt)));
+    attributes.push(KeyValue::new(
+        "llmgw.provider.id",
+        attempt.provider_id.clone(),
+    ));
+    if let Some(status) = record.status {
+        attributes.push(KeyValue::new("http.response.status_code", status));
+    }
+    let mut span_id = [0; 8];
+    span_id.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[8..]);
+    Some(SpanData {
+        span_context: SpanContext::new(
+            wire_trace_id(&record.trace_id),
+            SpanId::from_bytes(span_id),
+            TraceFlags::SAMPLED,
+            false,
+            Default::default(),
+        ),
+        parent_span_id: SpanId::INVALID,
+        parent_span_is_remote: false,
+        span_kind: SpanKind::Client,
+        name: span_name().into(),
+        start_time: observed.started_at,
+        end_time: observed.started_at + duration,
+        attributes,
+        dropped_attributes_count: 0,
+        events: Default::default(),
+        links: Default::default(),
+        status: error.map_or(Status::Ok, Status::error),
+        instrumentation_scope: InstrumentationScope::builder("llm-gateway").build(),
+    })
 }
 
 /// 把一条上游尝试的元数据转成 OTel 属性。
@@ -121,7 +235,17 @@ pub fn attempt_attributes(record: &SpanRecord) -> Vec<KeyValue> {
     record
         .attributes()
         .into_iter()
-        .map(|(key, value)| KeyValue::new(key, value))
+        .map(|(key, value)| match key {
+            gen_ai::USAGE_INPUT_TOKENS => KeyValue::new(
+                key,
+                i64::from(record.input_tokens.expect("only present when observed")),
+            ),
+            gen_ai::USAGE_OUTPUT_TOKENS => KeyValue::new(
+                key,
+                i64::from(record.output_tokens.expect("only present when observed")),
+            ),
+            _ => KeyValue::new(key, value),
+        })
         .collect()
 }
 

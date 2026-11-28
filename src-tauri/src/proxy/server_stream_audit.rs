@@ -221,6 +221,11 @@ impl StreamAudit {
                 context.model = Some(model.clone());
             }
         }
+        if chat_context {
+            context
+                .state
+                .publish_otlp_attempts(&context.trace_id, &context.records);
+        }
         let attempts = attempts_json_traced(
             &context.records,
             Some(&context.trace_id),

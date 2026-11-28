@@ -1,7 +1,7 @@
 //! Private per-attempt context. Returned streams own their captured observation;
 //! they never consult task-local context when polled or dropped.
 use super::{AttemptTiming, TimingMode, TimingSnapshot, TimingTerminal};
-use crate::{error::Result, proxy::upstream::UpstreamEvent};
+use crate::{domain::ReportedUsageEvidence, error::Result, proxy::upstream::UpstreamEvent};
 use futures_util::Stream;
 use parking_lot::Mutex;
 use serde::{Serialize, Serializer};
@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 type UpstreamStream = Pin<Box<dyn Stream<Item = Result<UpstreamEvent>> + Send>>;
@@ -21,6 +21,16 @@ pub struct SharedTiming {
     controls: Option<super::super::control_modes::WireModeSnapshot>,
     context: Option<super::super::observation_context::Snapshot>,
     generation: Option<super::super::generation::SharedGeneration>,
+    export: Option<Arc<Mutex<HttpExportMetadata>>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HttpExportMetadata {
+    pub started_at: SystemTime,
+    pub status: Option<u16>,
+    pub host: Option<String>,
+    pub usage: Option<(u32, u32)>,
+    pub response_model_matches: bool,
 }
 impl SharedTiming {
     fn new(mode: TimingMode) -> Self {
@@ -30,7 +40,11 @@ impl SharedTiming {
             controls: None,
             context: None,
             generation: None,
+            export: None,
         }
+    }
+    pub(crate) fn export_metadata(&self) -> Option<HttpExportMetadata> {
+        self.export.as_ref().map(|metadata| metadata.lock().clone())
     }
     pub(crate) fn wire_modes(&self) -> Option<super::super::control_modes::WireModeSnapshot> {
         self.controls
@@ -89,6 +103,7 @@ enum Scope {
     Ambiguous,
 }
 tokio::task_local! { static CURRENT: Arc<Mutex<Scope>>; }
+tokio::task_local! { pub(crate) static CAPTURE_OTLP: bool; }
 
 pub(crate) async fn observe_attempt<T, F, Fut>(make: F) -> (T, Option<SharedTiming>)
 where
@@ -198,6 +213,15 @@ impl HttpObservationGuard {
                 let mut timing = SharedTiming::new(mode);
                 timing.controls = controls;
                 timing.context = context;
+                if CAPTURE_OTLP.try_with(|enabled| *enabled).unwrap_or(false) {
+                    timing.export = Some(Arc::new(Mutex::new(HttpExportMetadata {
+                        started_at: SystemTime::now(),
+                        status: None,
+                        host: None,
+                        usage: None,
+                        response_model_matches: false,
+                    })));
+                }
                 if controls
                     .is_some_and(|c| c.dialect == super::super::control_modes::WireDialect::Ollama)
                 {
@@ -220,8 +244,36 @@ impl HttpObservationGuard {
     pub(crate) fn generation_observer(&self) -> Option<super::super::generation::SharedGeneration> {
         self.0.generation()
     }
+    #[cfg(test)]
     pub(crate) fn headers(&self) {
         self.0.headers();
+    }
+    pub(crate) fn response_headers(&self, response: &reqwest::Response) {
+        self.0.headers();
+        if let Some(metadata) = &self.0.export {
+            let mut metadata = metadata.lock();
+            metadata.status = Some(response.status().as_u16());
+            metadata.host = response.url().host_str().map(str::to_owned);
+        }
+    }
+    pub(crate) fn buffered_response(&self, model_matches: bool, usage: &ReportedUsageEvidence) {
+        if let Some(metadata) = &self.0.export {
+            let mut metadata = metadata.lock();
+            metadata.response_model_matches = model_matches;
+            if let ReportedUsageEvidence::Complete(usage) = usage {
+                metadata.usage = Some((usage.prompt_tokens, usage.completion_tokens));
+            }
+        }
+    }
+    fn streamed_usage(&self, event: &UpstreamEvent) {
+        if let (Some(metadata), UpstreamEvent::UsageObservation(raw)) = (&self.0.export, event) {
+            let count = |key| u32::try_from(raw.get(key)?.as_u64()?).ok();
+            if let (Some(input), Some(output)) =
+                (count("prompt_tokens"), count("completion_tokens"))
+            {
+                metadata.lock().usage = Some((input, output));
+            }
+        }
     }
     pub(crate) fn finish_result(&self, success: bool) {
         self.0.finish(if success {
@@ -259,6 +311,7 @@ impl Stream for ObservedStream {
         match &polled {
             Poll::Ready(Some(Ok(event))) => {
                 this.guard.0.event(event);
+                this.guard.streamed_usage(event);
                 if matches!(event, UpstreamEvent::Done { .. }) {
                     this.guard.0.finish(TimingTerminal::Completed);
                 }

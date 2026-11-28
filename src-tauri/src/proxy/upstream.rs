@@ -545,7 +545,7 @@ impl UpstreamClient {
                 .await
                 .map_err(|e| map_reqwest_err(&p.name, model, e))?;
             if let Some(observation) = &observation {
-                observation.headers();
+                observation.response_headers(&resp);
             }
 
             let status = resp.status();
@@ -600,6 +600,12 @@ impl UpstreamClient {
             };
             response.reported_usage_evidence =
                 super::reported_usage::observe(&v, p.dialect, response.usage.as_ref());
+            if let Some(observation) = &observation {
+                observation.buffered_response(
+                    v.get("model").and_then(serde_json::Value::as_str) == Some(model),
+                    &response.reported_usage_evidence,
+                );
+            }
             if let Some(budget) = budget {
                 budget.settle(response.reference_cost_usage()).await?;
             }
@@ -810,7 +816,7 @@ impl UpstreamClient {
                 ),
             ), observation_context);
         let resp = outgoing.send().await.map_err(|e| map_reqwest_err(&p.name, model, e))?;
-        if let Some(observation) = &observation { observation.headers(); }
+        if let Some(observation) = &observation { observation.response_headers(&resp); }
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();

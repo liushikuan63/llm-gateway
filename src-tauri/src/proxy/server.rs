@@ -146,6 +146,7 @@ pub struct GatewayState {
     native_runtime_ids: parking_lot::RwLock<std::collections::HashSet<String>>,
     pub db: db::Db,
     audit_tasks: Arc<audit_tasks::AuditTasks>,
+    telemetry: parking_lot::RwLock<Option<crate::telemetry::TelemetryGuard>>,
     pub cfg: Arc<parking_lot::RwLock<AppConfig>>,
     pub catalog: Arc<crate::model_catalog::maintenance::Manager>,
     pub cost_gate: Arc<CostGate>,
@@ -915,7 +916,40 @@ impl GatewayState {
         );
         audits.and(sources)
     }
+    // Only configuration matching the startup snapshot can capture or publish.
+    // Configuration changes do not replace the exporter.
+    fn captures_otlp(&self) -> bool {
+        self.telemetry
+            .read()
+            .as_ref()
+            .is_some_and(|guard| guard.matches_config(&self.cfg.read().telemetry))
+    }
+    fn publish_otlp_attempts(&self, trace_id: &str, attempts: &[AttemptRecord]) {
+        if attempts.is_empty() {
+            return;
+        }
+        let telemetry = self.telemetry.read();
+        if let Some(guard) = telemetry.as_ref() {
+            let cfg = self.cfg.read();
+            if guard.matches_config(&cfg.telemetry) {
+                guard.publish(trace_id, attempts);
+            }
+        }
+    }
+    pub(crate) async fn shutdown_telemetry(&self) {
+        // Only final application exit consumes the guard; listener toggles retain it.
+        let guard = self.telemetry.write().take();
+        if let Some(guard) = guard {
+            if tokio::task::spawn_blocking(move || guard.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("OTLP exporter shutdown task failed");
+            }
+        }
+    }
     pub fn new(db: db::Db, cfg: AppConfig) -> Self {
+        let telemetry = crate::telemetry::init(&cfg.telemetry);
         let health = Arc::new(HealthRegistry::new());
         let limiter = Arc::new(RateLimiter::new());
         let router = Arc::new(GatewayRouter::with_custom_rules(
@@ -976,6 +1010,7 @@ impl GatewayState {
             trae,
             native_runtime_ids: parking_lot::RwLock::new(std::collections::HashSet::new()),
             audit_tasks: Arc::new(audit_tasks::AuditTasks::default()),
+            telemetry: parking_lot::RwLock::new(telemetry),
             db,
             cfg,
             catalog,
@@ -6207,6 +6242,14 @@ fn order_buffered_cascade(
 
 /// 非流式请求执行与缓存。
 async fn normal_dispatch(state: Arc<GatewayState>, input: DispatchInput) -> Response {
+    // Keep the large dispatch future out of the nested task-local scope frames.
+    let dispatch = Box::pin(normal_dispatch_scoped(state.clone(), input));
+    super::timing::observation::CAPTURE_OTLP
+        .scope(state.captures_otlp(), dispatch)
+        .await
+}
+
+async fn normal_dispatch_scoped(state: Arc<GatewayState>, input: DispatchInput) -> Response {
     let started = Instant::now();
     let records: AttemptRecordSink = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let (audit, progress) = stream_audit::StreamAudit::new(stream_audit::AuditContext {
@@ -6815,6 +6858,7 @@ async fn normal_dispatch_inner(
                 schedule_compaction(state.clone(), session_id.clone(), wire_options.cost_policy);
             }
 
+            state.publish_otlp_attempts(&trace_id, &attempt_records);
             let audit_state = state.clone();
             let audit_session_id = session_id.clone();
             let audit_requested_model = req.model.clone();
@@ -6975,6 +7019,7 @@ async fn normal_dispatch_inner(
                 currency: None,
                 errors: 1,
             });
+            state.publish_otlp_attempts(&trace_id, &attempt_records);
             let st = state.clone();
             let sid = session_id.clone();
             let kind = classify(&e);
@@ -7041,6 +7086,13 @@ struct PreparedUpstreamStream {
 /// 一旦已经向客户端吐出第一个 delta，就不再换家 —— 否则用户会看到两截拼起来的回答。
 /// 因此只有在拿到首个 delta 之前的失败才允许切换。
 async fn stream_dispatch(state: Arc<GatewayState>, input: DispatchInput) -> Response {
+    let dispatch = Box::pin(stream_dispatch_scoped(state.clone(), input));
+    super::timing::observation::CAPTURE_OTLP
+        .scope(state.captures_otlp(), dispatch)
+        .await
+}
+
+async fn stream_dispatch_scoped(state: Arc<GatewayState>, input: DispatchInput) -> Response {
     use async_stream::stream;
 
     let route = input.route_trace();
@@ -7233,6 +7285,7 @@ async fn stream_dispatch(state: Arc<GatewayState>, input: DispatchInput) -> Resp
                     session_id: &session_id,
                     requested_model: &req.model,
                     client: client.as_deref(),
+                    trace_id: &trace_id,
                     attempts,
                     started,
                     error: &error,
@@ -7862,6 +7915,7 @@ struct FailedStreamAudit<'a> {
     session_id: &'a str,
     requested_model: &'a str,
     client: Option<&'a str>,
+    trace_id: &'a str,
     attempts: usize,
     started: Instant,
     error: &'a GatewayError,
@@ -7873,17 +7927,21 @@ fn spawn_failed_stream_audit(state: Arc<GatewayState>, audit: FailedStreamAudit<
         session_id,
         requested_model,
         client,
+        trace_id,
         attempts,
         started,
         error,
         records,
     } = audit;
+    state.publish_otlp_attempts(trace_id, records);
+    // Enrich before detaching so subject/personal-test projections retain their context.
+    let attempts_json = attempts_json_traced(records, Some(trace_id), Some(session_id));
+    let trace_id = trace_id.to_owned();
     let session_id = session_id.to_string();
     let requested_model = requested_model.to_string();
     let client = client.map(str::to_owned);
     let status = error.http_status().as_u16() as i64;
     let kind = classify(error);
-    let attempts_json = attempts_json(records);
     let audit_tasks = state.audit_tasks();
     audit_tasks.spawn(async move {
         repo::log_request(
@@ -7897,9 +7955,8 @@ fn spawn_failed_stream_audit(state: Arc<GatewayState>, audit: FailedStreamAudit<
                 // 改写后的提示词默认不落库；只有开了 audit.store_refined_prompt
                 // 才会由 refined_prompt_to_store 返回脱敏后的文本。失败路径一律 None。
                 refined_prompt: None,
-                // 这条路径不在 dispatch 里（没有入口处的 traceId 可用），
-                // 就地生成一个：本地永远要有，不能因为路径不同就留空。
-                trace_id: &crate::trace::new_trace_id(),
+                // Keep the resolved request identity across the detached audit task.
+                trace_id: &trace_id,
                 requested_model: &requested_model,
                 routed_provider: None,
                 routed_model: None,

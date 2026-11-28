@@ -36,7 +36,7 @@ async fn mock_upstream(state: MockState) -> Router {
     // 都不是本卡要测的东西，钉死一个路径会让「路径不匹配」以 404 的形式
     // 混进 traceId 的用例里，看起来像功能坏了。
     // （同款做法见 tests/response_cache.rs:32。）
-    Router::new().fallback(post(move |Json(_body): Json<serde_json::Value>| {
+    Router::new().fallback(post(move |Json(body): Json<serde_json::Value>| {
         let state = state.clone();
         async move {
             let n = state.calls.fetch_add(1, Ordering::SeqCst);
@@ -46,6 +46,20 @@ async fn mock_upstream(state: MockState) -> Router {
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"error": {"message": "上游 500"}})),
                 )
+                    .into_response();
+            }
+            if body["stream"] == true {
+                let mut frames = String::from(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"otlp-wire-private-stream-canary\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16}}\n\n",
+                ));
+                if !body["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.iter().any(|m| m["content"] == "otlp-wire-incomplete"))
+                {
+                    frames.push_str("data: [DONE]\n\n");
+                }
+                return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], frames)
                     .into_response();
             }
             Json(serde_json::json!({
@@ -65,6 +79,120 @@ async fn mock_upstream(state: MockState) -> Router {
 }
 
 use axum::response::IntoResponse;
+
+// The wire controls use listener ownership, rather than a released port followed
+// by a health probe. Existing trace fixtures keep their original behaviour.
+struct OwnedTraceHarness {
+    upstream: MockState,
+    upstream_task: JoinHandle<()>,
+    base_url: String,
+    db: db::Db,
+    gateway: Arc<GatewayState>,
+    service: llm_gateway_lib::proxy_control::gateway::GatewayService,
+}
+
+impl Drop for OwnedTraceHarness {
+    fn drop(&mut self) {
+        self.upstream_task.abort();
+    }
+}
+
+impl OwnedTraceHarness {
+    async fn start(endpoint: &str) -> Self {
+        let database = db::Db::connect_in_memory().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        for index in 0..2 {
+            let mut p = provider(&format!("mock{index}"), format!("http://{upstream_addr}"));
+            p.priority = 100 - index;
+            repo::upsert_provider(database.pool(), &p).await.unwrap();
+        }
+        let mut config = AppConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            unified_key: KEY.into(),
+            failover_enabled: true,
+            max_fallback_attempts: 5,
+            ..Default::default()
+        };
+        config.telemetry.otlp.endpoint = endpoint.into();
+        config.telemetry.otlp.service_name = "llmgw-wire-fixture".into();
+        let gateway = Arc::new(GatewayState::new(database.clone(), config));
+        gateway.reload_providers().await.unwrap();
+        let service = llm_gateway_lib::proxy_control::gateway::GatewayService::new(gateway.clone());
+        let status = service.set_enabled(true).await.unwrap();
+        assert!(status.running);
+        assert!(status.last_error.is_none());
+        let addr: std::net::SocketAddr = status.bound_addr.unwrap().parse().unwrap();
+        assert!(addr.is_ipv4() && addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        let upstream = MockState::default();
+        let app = mock_upstream(upstream.clone()).await;
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("owned mock listener");
+        });
+        Self {
+            upstream,
+            upstream_task,
+            base_url: format!("http://{addr}"),
+            db: database,
+            gateway,
+            service,
+        }
+    }
+
+    async fn finish(&mut self, case: &str, mode: &str, assertions_passed: bool) {
+        // GatewayService disable owns listener stop and audit drain. This is not
+        // the desktop Exit path, nor a claim that the OTLP exporter was flushed.
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(12), self.service.set_enabled(false)).await;
+        let gateway_stopped =
+            matches!(stopped, Ok(Ok(ref status)) if !status.running && status.last_error.is_none());
+        let rows = tokio::time::timeout(
+            Duration::from_secs(5),
+            repo::query_requests(self.db.pool(), &RequestFilter::default()),
+        )
+        .await;
+        let audit_rows = rows
+            .as_ref()
+            .ok()
+            .and_then(|r| r.as_ref().ok())
+            .map(|(rows, _)| rows.len());
+        self.upstream_task.abort();
+        let mock_stopped = matches!(
+            tokio::time::timeout(Duration::from_secs(5), &mut self.upstream_task).await,
+            Ok(Err(ref error)) if error.is_cancelled()
+        );
+        let pool_closed = tokio::time::timeout(Duration::from_secs(5), self.db.pool().close())
+            .await
+            .is_ok()
+            && self.db.pool().is_closed();
+        eprintln!(
+            "{case} {}",
+            serde_json::json!({
+                "mode": mode,
+                "assertionsPassed": assertions_passed,
+                "upstreamCalls": self.upstream.calls.load(Ordering::SeqCst),
+                "auditRows": audit_rows,
+                "cleanup": {
+                    "gatewayStoppedAndAuditDrained": gateway_stopped,
+                    "mockStopped": mock_stopped,
+                    "poolClosed": pool_closed,
+                    "otlpFlushClaimed": false
+                }
+            })
+        );
+        assert!(
+            gateway_stopped,
+            "owned gateway stop/audit drain: {stopped:?}"
+        );
+        assert!(audit_rows.is_some(), "owned audit query failed");
+        assert!(mock_stopped, "owned mock did not stop normally");
+        assert!(pool_closed, "owned in-memory database did not close");
+    }
+}
 
 fn model(alias: &str) -> ModelRef {
     ModelRef {
@@ -242,6 +370,167 @@ async fn wait_rows(db: &db::Db, want: usize) -> Vec<llm_gateway_lib::audit::Audi
 }
 
 // ------------------------------ traceId 生成与透传 ------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the owned loopback collector in scripts/otlp-wire-test.cjs"]
+async fn otlp_wire_owned_loopback() {
+    use futures_util::FutureExt;
+
+    let mode = std::env::var("LLMGW_TEST_OTLP_MODE").expect("wire harness mode");
+    let port: u16 = std::env::var("LLMGW_TEST_OTLP_PORT")
+        .expect("wire harness port")
+        .parse()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    let endpoint = match mode.as_str() {
+        "disabled" => String::new(),
+        "enabled" | "rejected" => format!("http://127.0.0.1:{port}"),
+        _ => panic!("unknown wire harness mode"),
+    };
+    let mut h = OwnedTraceHarness::start(&endpoint).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        h.upstream.fail_first.store(1, Ordering::SeqCst);
+        let trace = "613cb8204ff24e44be59ff2ef83b4806";
+        let response = client()
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(KEY)
+            .header("x-trace-id", trace)
+            .json(&serde_json::json!({
+                "model": "plain-model",
+                "messages": [{"role": "user", "content": "otlp-wire-private-prompt-canary"}]
+            }))
+            .send()
+            .await
+            .expect("send fixture request");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-trace-id"], trace);
+        assert!(response.text().await.unwrap().contains("好的"));
+        assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 2);
+        let rows = wait_rows(&h.db, 1).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].trace_id.as_deref(), Some(trace));
+        assert_eq!(rows[0].attempts.len(), 2);
+
+        if mode == "enabled" {
+            for (stream_trace, content, complete) in [
+                ("a1b2-c3d4-e5f6", "otlp-wire-private-prompt-canary", true),
+                (
+                    "8b4a250c10654fe2808b442e8ef6ced0",
+                    "otlp-wire-incomplete",
+                    false,
+                ),
+            ] {
+                let response = client()
+                    .post(format!("{}/v1/chat/completions", h.base_url))
+                    .bearer_auth(KEY)
+                    .header("x-trace-id", stream_trace)
+                    .json(&serde_json::json!({
+                        "model": "plain-model",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": content}]
+                    }))
+                    .send()
+                    .await
+                    .expect("send stream fixture request");
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["x-trace-id"], stream_trace);
+                let body = response.text().await.unwrap();
+                assert!(body.contains("otlp-wire-private-stream-canary"));
+                assert_eq!(body.contains("[DONE]"), complete);
+            }
+            assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 4);
+            let rows = wait_rows(&h.db, 3).await;
+            assert_eq!(rows.len(), 3);
+            for (trace, status) in [
+                ("a1b2-c3d4-e5f6", 200),
+                ("8b4a250c10654fe2808b442e8ef6ced0", 502),
+            ] {
+                let row = rows
+                    .iter()
+                    .find(|row| row.trace_id.as_deref() == Some(trace))
+                    .expect("stream audit row");
+                assert_eq!(row.status, Some(status));
+                assert_eq!(row.attempts.len(), 1);
+            }
+
+            let mut local_only = h.gateway.cfg_snapshot();
+            local_only.telemetry.otlp.endpoint.clear();
+            h.gateway.update_cfg(local_only);
+            for provider in ["mock0", "mock1"] {
+                h.gateway.health.reset(provider, "plain-model");
+            }
+            let local_trace = "8c4a250c10654fe2808b442e8ef6ced0";
+            let response = post_with_trace(&h.base_url, Some(local_trace)).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["x-trace-id"], local_trace);
+            assert!(response.text().await.unwrap().contains("好的"));
+            assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 5);
+            let rows = wait_rows(&h.db, 4).await;
+            assert_eq!(rows.len(), 4);
+            let local_row = rows
+                .iter()
+                .find(|row| row.trace_id.as_deref() == Some(local_trace))
+                .expect("local audit after disabling exporter");
+            assert_eq!(local_row.status, Some(200));
+            assert_eq!(local_row.attempts.len(), 1);
+        }
+        // An observation window for the owned collector, not a shutdown flush.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    })
+    .catch_unwind()
+    .await;
+    h.finish("OTLP_WIRE_FIXTURE", &mode, result.is_ok()).await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_failed_before_first_event_preserves_request_trace() {
+    use futures_util::FutureExt;
+
+    let mut h = OwnedTraceHarness::start("").await;
+    let result = std::panic::AssertUnwindSafe(async {
+        h.upstream.fail_first.store(2, Ordering::SeqCst);
+        let given = "c31d28491bfa40109ead2f21dfdc3210";
+        let response = client()
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(KEY)
+            .header("x-trace-id", given)
+            .json(&serde_json::json!({
+                "model": "plain-model",
+                "stream": true,
+                "messages": [{"role": "user", "content": "owned failed-stream trace control"}]
+            }))
+            .send()
+            .await
+            .expect("send pre-first-event failure control");
+        assert!(response.status().is_server_error());
+        // Error responses do not promise a trace header; correlate the audit
+        // against the ID supplied on the request, even before the first event.
+        response.bytes().await.unwrap();
+        assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 2);
+        let rows = wait_rows(&h.db, 1).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].trace_id.as_deref(),
+            Some(given),
+            "failed-stream audit must retain the incoming trace ID"
+        );
+        assert_eq!(rows[0].attempts.len(), 2);
+        for (index, attempt) in rows[0].attempts.iter().enumerate() {
+            assert_eq!(attempt["trace_id"].as_str(), Some(given));
+            assert_eq!(attempt["attempt"].as_u64(), Some(index as u64));
+        }
+    })
+    .catch_unwind()
+    .await;
+    h.finish("R160_FAILED_STREAM_TRACE", "disabled", result.is_ok())
+        .await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
 
 #[tokio::test]
 async fn 入站请求生成_trace_id_并写进审计行() {
