@@ -161,6 +161,8 @@ pub(super) struct StreamAudit {
     context: AuditContext,
     progress: Arc<Mutex<Progress>>,
     runtime: tokio::runtime::Handle,
+    budget: Option<Arc<crate::budget::holds::Request>>,
+    client_journal: Option<Arc<crate::proxy::client_journal::RequestContext>>,
 }
 impl StreamAudit {
     pub fn new(mut context: AuditContext) -> (Self, ProgressHandle) {
@@ -175,6 +177,8 @@ impl StreamAudit {
                 context,
                 progress,
                 runtime: tokio::runtime::Handle::current(),
+                budget: crate::budget::holds::current(),
+                client_journal: crate::proxy::client_journal::current(),
             },
             handle,
         )
@@ -189,6 +193,8 @@ impl StreamAudit {
             mut context,
             progress,
             runtime,
+            budget,
+            client_journal,
         } = self;
         // No other writer survives the inner stream's destruction.
         let progress = std::mem::take(&mut *progress.lock());
@@ -236,7 +242,7 @@ impl StreamAudit {
             .latency_ms
             .unwrap_or_else(|| context.started.elapsed().as_millis().min(i64::MAX as u128) as i64);
         let audit_tasks = context.state.audit_tasks();
-        audit_tasks.spawn_on(&runtime, async move {
+        audit_tasks.spawn_on_scoped(&runtime, budget, client_journal, async move {
             let log = repo::RequestLog {
                 session_id: chat_context.then_some(context.session_id.as_str()), client: context.client.as_deref(),
                 access_key_id: crate::budget::access_key_id_of(context.client.as_deref()),
@@ -251,7 +257,9 @@ impl StreamAudit {
                 estimated_prompt_tokens: chat_context.then_some(context.estimated_prompt), attempts_json: attempts.as_deref(),
                 route: context.route,
             };
-            let result = if let Some(usage) = progress.completed_usage.as_deref() {
+            let result = if chat_context {
+                repo::log_request_with_client(&context.state.db, log, progress.completed_usage.as_deref()).await
+            } else if let Some(usage) = progress.completed_usage.as_deref() {
                 repo::log_request_with_usage(context.state.db.pool(), log, usage).await
             } else {
                 repo::log_request(context.state.db.pool(), log).await
@@ -457,6 +465,139 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         worker.abort();
     }
+    #[tokio::test]
+    async fn creation_context_survives_foreign_drop_and_explicit_none() {
+        use crate::{budget::holds, proxy::client_journal as journal};
+        use repo::client_usage_journal::AttemptKind;
+        for captured in [true, false] {
+            let (db, mut context) = owned_context().await;
+            let state = context.state.clone();
+            let now = chrono::Utc::now();
+            let key = crate::domain::RemoteAccessKey {
+                id: "owned-journal-budget".into(),
+                label: "owned".into(),
+                key_hash: "owned".into(),
+                enabled: true,
+                rpm_limit: 0,
+                monthly_budget_micros: 1,
+                budget_currency: "USD".into(),
+                allowed_models: vec![],
+                created_at: now,
+                updated_at: now,
+            };
+            repo::create_remote_access_key(db.pool(), &key)
+                .await
+                .unwrap();
+            context.client = Some(format!("remote-key:{}", key.id));
+            let budget_a = holds::request(&state, key.clone());
+            let budget_b = holds::request(&state, key);
+            let client_a = journal::RequestContext::new(&db);
+            let client_b = journal::RequestContext::new(&db);
+            let id_a = journal::scope(
+                Some(client_a.clone()),
+                journal::record_if_owned(&db, AttemptKind::Stream),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let id_b = journal::scope(
+                Some(client_b.clone()),
+                journal::record_if_owned(&db, AttemptKind::Stream),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(holds::current().is_none());
+            assert!(journal::current().is_none());
+            let (audit, _) = if captured {
+                holds::scope(
+                    budget_a.clone(),
+                    journal::scope(Some(client_a.clone()), async { StreamAudit::new(context) }),
+                )
+                .await
+            } else {
+                StreamAudit::new(context)
+            };
+            let expected_budget = captured.then(|| budget_a.uuid.clone());
+            let expected_client = captured.then(|| client_a.scope_id().to_owned());
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let tasks = state.audit_tasks();
+            holds::scope(
+                budget_b.clone(),
+                journal::scope(Some(client_b.clone()), async {
+                    // Read the actual spawned task-locals as well as the durable result:
+                    // route.budget_admission alone could conceal a wrong ambient owner.
+                    tasks.spawn_on_scoped(
+                        &tokio::runtime::Handle::current(),
+                        audit.budget.clone(),
+                        audit.client_journal.clone(),
+                        async move {
+                            send.send((
+                                holds::current().map(|v| v.uuid.clone()),
+                                journal::current().map(|v| v.scope_id().to_owned()),
+                            ))
+                            .unwrap();
+                            Ok::<_, ()>(())
+                        },
+                    );
+                    drop(wrap(futures_util::stream::pending::<()>(), audit));
+                }),
+            )
+            .await;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), receive)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                (expected_budget, expected_client)
+            );
+            tasks.drain(Duration::from_secs(5)).await.unwrap();
+            let rows = sqlx::query_as::<_, (i64, i64)>("SELECT id,status FROM requests")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, 499);
+            let linked_a = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT audit_request_id FROM usage_attempt_journal_v2 WHERE attempt_id=?",
+            )
+            .bind(id_a)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            let linked_b = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT audit_request_id FROM usage_attempt_journal_v2 WHERE attempt_id=?",
+            )
+            .bind(id_b)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(linked_a, captured.then_some(rows[0].0));
+            assert_eq!(linked_b, None);
+            let holds = sqlx::query_as::<_, (String, Option<i64>)>(
+                "SELECT gateway_request_uuid,audit_request_id FROM budget_holds",
+            )
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                holds,
+                if captured {
+                    vec![(budget_a.uuid.clone(), Some(rows[0].0))]
+                } else {
+                    vec![]
+                }
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                db.pool().acquire().await.unwrap().close().await.unwrap();
+                db.pool().close().await;
+                assert_eq!(db.pool().size(), 0);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     async fn owned_context() -> (db::Db, AuditContext) {
         let db = db::Db::connect_in_memory().await.unwrap();
         let context = AuditContext {

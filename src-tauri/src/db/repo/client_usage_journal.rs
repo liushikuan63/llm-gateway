@@ -134,6 +134,40 @@ pub async fn mark_agent_gate(
     finish(transaction, result).await
 }
 
+/// Link only ordinary physical attempts in the caller's existing audit transaction.
+/// Exact IDs, one owner and a disjoint kind domain prevent accidental native links.
+pub(super) async fn link_ordinary_audits_in_conn(
+    connection: &mut SqliteConnection,
+    scope_id: &str,
+    attempt_ids: &[String],
+    request_id: i64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_uuid(scope_id) && request_id > 0 && !attempt_ids.is_empty(),
+        "client_usage_journal_invalid_link"
+    );
+    let mut unique = std::collections::HashSet::new();
+    for id in attempt_ids {
+        anyhow::ensure!(
+            valid_uuid(id) && unique.insert(id),
+            "client_usage_journal_invalid_link"
+        );
+    }
+    contract(connection).await?;
+    for id in attempt_ids {
+        let changed = sqlx::query(
+            "UPDATE usage_attempt_journal_v2 SET audit_request_id=? WHERE attempt_id=? AND scope_id=? AND kind IN ('buffered','stream') AND audit_request_id IS NULL AND background_scope_id IS NULL AND known_not_sent=0 AND reviewed_at IS NULL AND EXISTS(SELECT 1 FROM requests WHERE id=?)",
+        )
+        .bind(request_id).bind(id).bind(scope_id).bind(request_id)
+        .execute(&mut *connection).await.map_err(unavailable)?;
+        anyhow::ensure!(
+            changed.rows_affected() == 1,
+            "client_usage_journal_state_conflict"
+        );
+    }
+    Ok(())
+}
+
 /// Join the exact request's intent without committing the caller's audit transaction.
 pub(super) async fn link_native_audit_in_conn(
     connection: &mut SqliteConnection,

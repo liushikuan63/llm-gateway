@@ -329,7 +329,7 @@ impl HealthRegistry {
 
     pub fn record_failure(&self, provider_id: &str, model: &str, err: &crate::error::GatewayError) {
         // Local admission/storage refusal is not evidence of provider health.
-        if err.is_budget_rejection() {
+        if err.is_budget_rejection() || err.is_local_dispatch_rejection() {
             return;
         }
         let health = match err {

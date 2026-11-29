@@ -62,14 +62,34 @@ impl AuditTasks {
         F: Future<Output = Result<(), E>> + Send + 'static,
         E: Send + 'static,
     {
+        self.spawn_on_scoped(
+            runtime,
+            crate::budget::holds::current(),
+            crate::proxy::client_journal::current(),
+            future,
+        );
+    }
+    // A body owner supplies both snapshots, including None. Never borrow the
+    // ambient task-local owner from a later poll/Drop on a different request.
+    pub(crate) fn spawn_on_scoped<F, E>(
+        self: &Arc<Self>,
+        runtime: &Handle,
+        budget: Option<Arc<crate::budget::holds::Request>>,
+        client: Option<Arc<crate::proxy::client_journal::RequestContext>>,
+        future: F,
+    ) where
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: Send + 'static,
+    {
         self.pending.fetch_add(1, Ordering::AcqRel);
         // Construct before spawning: runtime shutdown may drop an unpolled future.
         let completion = Completion {
             owner: self.clone(),
             settled: false,
         };
-        let budget = crate::budget::holds::current();
         runtime.spawn(async move {
+            // Tokio tasks start without task-locals; None budget stays absent.
+            let future = crate::proxy::client_journal::scope(client, future);
             let failed = match budget {
                 Some(budget) => crate::budget::holds::scope(budget, future).await.is_err(),
                 None => future.await.is_err(),

@@ -469,6 +469,9 @@ impl<'a> FailoverChain<'a> {
                     });
                 }
                 Err(e) => {
+                    if e.is_local_dispatch_rejection() {
+                        return Err(e);
+                    }
                     if matches!(e, GatewayError::FreePolicyRejected { .. }) {
                         attempts = attempts.saturating_sub(1);
                         last_err = Some(e);
@@ -535,6 +538,11 @@ impl<'a> FailoverChain<'a> {
                                 last_err = Some(e);
                                 continue;
                             }
+                            ConfirmOutcome::Undecidable(Some(error))
+                                if error.is_local_dispatch_rejection() =>
+                            {
+                                return Err(error);
+                            }
                             ConfirmOutcome::Undecidable(seen) => {
                                 last_err = Some(seen.unwrap_or(e));
                                 continue;
@@ -598,6 +606,10 @@ impl<'a> FailoverChain<'a> {
                     return ConfirmOutcome::Recovered(v);
                 }
                 Err(e) => {
+                    if e.is_local_dispatch_rejection() {
+                        *attempts = attempts.saturating_sub(1);
+                        return ConfirmOutcome::Undecidable(Some(e));
+                    }
                     if matches!(e, GatewayError::FreePolicyRejected { .. }) {
                         *attempts = attempts.saturating_sub(1);
                         return ConfirmOutcome::Undecidable(Some(e));
@@ -636,6 +648,7 @@ enum ConfirmOutcome<T> {
 /// 把一次失败归类成人类可读的原因，写进请求日志的 error 字段
 pub fn classify(err: &GatewayError) -> &'static str {
     match err {
+        GatewayError::LocalDispatchRejected => "client_usage_journal_unavailable",
         GatewayError::FreePolicyRejected { .. } => "free_policy_rejected",
         GatewayError::NoReplay { source } => classify(source),
         GatewayError::Upstream { status, .. } => match *status {
@@ -676,4 +689,84 @@ pub fn describe_chain(
         })
         .collect::<Vec<_>>()
         .join(" → ")
+}
+
+#[cfg(test)]
+mod journal_refusal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_journal_refusal_stops_initial_and_auth_confirmation_before_observers() {
+        for confirm in [false, true] {
+            for wrapped in [false, true] {
+                let now = chrono::Utc::now();
+                let candidates: Vec<Candidate> = ["first", "backup"].into_iter().map(|id| {
+                    let provider: Provider = serde_json::from_value(serde_json::json!({
+                        "id":id,"name":id,"dialect":"openai","base_url":"http://127.0.0.1:1",
+                        "api_key_enc":"owned-synthetic-not-dispatched","enabled":true,"priority":0,
+                        "models":[{"alias":"owned","upstream":"owned","context_window":32768,
+                        "supports_tools":false,"supports_vision":false,"supports_audio":false,"supports_video":false,
+                        "supports_thinking":false,"supports_stream":true,"model_type":"chat","enabled":true}],
+                        "rpm_limit":0,"intelligence":0,"created_at":now,"updated_at":now
+                    })).unwrap();
+                    Candidate {model:provider.models[0].clone(),provider,requested_model:"owned".into(),exact_match:true,virtual_strategy:None}
+                }).collect();
+                let flag = AtomicFlag::new();
+                let chain = FailoverChain::new(&candidates, 3, &flag)
+                    .with_auth_policy(AuthFailureMode::SkipAndDisable, 1);
+                let calls = std::cell::Cell::new(0usize);
+                let health_calls = std::cell::Cell::new(0usize);
+                let disables = std::cell::Cell::new(0usize);
+                let mut records = Vec::new();
+                let result = chain
+                    .run_with_auth_policy(
+                        &mut records,
+                        |provider, model| {
+                            assert_eq!(
+                                provider.id, "first",
+                                "local refusal must not reach the backup"
+                            );
+                            let call = calls.get();
+                            calls.set(call + 1);
+                            let error = if confirm && call == 0 {
+                                GatewayError::Upstream {
+                                    provider: provider.name,
+                                    model,
+                                    status: 401,
+                                    body: "owned".into(),
+                                }
+                            } else if wrapped {
+                                GatewayError::LocalDispatchRejected.no_replay()
+                            } else {
+                                GatewayError::LocalDispatchRejected
+                            };
+                            std::future::ready(Err::<(), _>(error))
+                        },
+                        |_, _, error| {
+                            assert!(!error.is_local_dispatch_rejection());
+                            health_calls.set(health_calls.get() + 1);
+                        },
+                        |_, _| {
+                            disables.set(disables.get() + 1);
+                        },
+                    )
+                    .await;
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => panic!("local rejection returned success"),
+                };
+                assert!(error.is_local_dispatch_rejection());
+                assert_eq!(error.http_status().as_u16(), 503);
+                assert_eq!(
+                    error.to_openai_error()["error"]["code"],
+                    "client_usage_journal_unavailable"
+                );
+                assert!(!error.retryable());
+                assert_eq!(calls.get(), if confirm { 2 } else { 1 });
+                assert_eq!(health_calls.get(), usize::from(confirm));
+                assert_eq!(records.len(), usize::from(confirm));
+                assert_eq!(disables.get(), 0);
+            }
+        }
+    }
 }

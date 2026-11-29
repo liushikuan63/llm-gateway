@@ -598,8 +598,13 @@ impl GatewayState {
                 .map_err(|e| GatewayError::Protocol(e).no_replay())?;
         }
         let permit = self.account_permit(provider, model, options).await?;
-        let result = self
-            .call_chat_upstream_inner(
+        let result = async {
+            super::client_journal::record_if_owned(
+                &self.db,
+                repo::client_usage_journal::AttemptKind::Buffered,
+            )
+            .await?;
+            self.call_chat_upstream_inner(
                 provider,
                 req,
                 model,
@@ -610,7 +615,9 @@ impl GatewayState {
                     permit: permit.clone(),
                 },
             )
-            .await;
+            .await
+        }
+        .await;
         let result = match (result, permit) {
             (Err(error), Some(permit)) => Err(permit.failed(error).await),
             (result, _) => result,
@@ -773,8 +780,13 @@ impl GatewayState {
             ));
         }
         let permit = self.account_permit(provider, model, options).await?;
-        let result = self
-            .call_chat_upstream_stream_inner(
+        let result = async {
+            super::client_journal::record_if_owned(
+                &self.db,
+                repo::client_usage_journal::AttemptKind::Stream,
+            )
+            .await?;
+            self.call_chat_upstream_stream_inner(
                 provider,
                 req,
                 model,
@@ -785,7 +797,9 @@ impl GatewayState {
                     permit: permit.clone(),
                 },
             )
-            .await;
+            .await
+        }
+        .await;
         match (result, permit) {
             (Err(error), Some(permit)) => Err(permit.failed(error).await),
             (result, _) => result,
@@ -6244,9 +6258,11 @@ fn order_buffered_cascade(
 async fn normal_dispatch(state: Arc<GatewayState>, input: DispatchInput) -> Response {
     // Keep the large dispatch future out of the nested task-local scope frames.
     let dispatch = Box::pin(normal_dispatch_scoped(state.clone(), input));
-    super::timing::observation::CAPTURE_OTLP
-        .scope(state.captures_otlp(), dispatch)
-        .await
+    super::client_journal::response_scope(
+        &state.db,
+        super::timing::observation::CAPTURE_OTLP.scope(state.captures_otlp(), dispatch),
+    )
+    .await
 }
 
 async fn normal_dispatch_scoped(state: Arc<GatewayState>, input: DispatchInput) -> Response {
@@ -6455,8 +6471,8 @@ async fn normal_dispatch_inner(
                     let latency_ms = started.elapsed().as_millis() as i64;
                     let audit_tasks = audit_state.audit_tasks();
                     audit_tasks.spawn(async move {
-                        repo::log_request(
-                            audit_state.db.pool(),
+                        repo::log_request_with_client(
+                            &audit_state.db,
                             repo::RequestLog {
                                 session_id: Some(&audit_session_id),
                                 client: audit_client.as_deref(),
@@ -6481,6 +6497,7 @@ async fn normal_dispatch_inner(
                                 refined_prompt: audit_refined_prompt.as_deref(),
                                 trace_id: &audit_trace_id,
                             },
+                            None,
                         )
                         .await
                     });
@@ -6892,8 +6909,8 @@ async fn normal_dispatch_inner(
             let audit_trace_id = trace_id.clone();
             let audit_tasks = audit_state.audit_tasks();
             audit_tasks.spawn(async move {
-                repo::log_request_with_usage(
-                    audit_state.db.pool(),
+                repo::log_request_with_client(
+                    &audit_state.db,
                     repo::RequestLog {
                         session_id: Some(&audit_session_id),
                         client: audit_client.as_deref(),
@@ -6919,7 +6936,7 @@ async fn normal_dispatch_inner(
                         attempts_json: audit_attempts.as_deref(),
                         route: audit_route,
                     },
-                    &call_usage,
+                    Some(&call_usage),
                 )
                 .await
             });
@@ -7035,8 +7052,8 @@ async fn normal_dispatch_inner(
                 attempts_json_traced(&attempt_records, Some(&audit_trace_id), Some(&session_id));
             let audit_tasks = st.audit_tasks();
             audit_tasks.spawn(async move {
-                repo::log_request_with_usage(
-                    st.db.pool(),
+                repo::log_request_with_client(
+                    &st.db,
                     repo::RequestLog {
                         session_id: Some(&sid),
                         client: audit_client.as_deref(),
@@ -7063,7 +7080,7 @@ async fn normal_dispatch_inner(
                         attempts_json: audit_attempts.as_deref(),
                         route: Default::default(),
                     },
-                    &call_usage,
+                    Some(&call_usage),
                 )
                 .await
             });
@@ -7087,9 +7104,11 @@ struct PreparedUpstreamStream {
 /// 因此只有在拿到首个 delta 之前的失败才允许切换。
 async fn stream_dispatch(state: Arc<GatewayState>, input: DispatchInput) -> Response {
     let dispatch = Box::pin(stream_dispatch_scoped(state.clone(), input));
-    super::timing::observation::CAPTURE_OTLP
-        .scope(state.captures_otlp(), dispatch)
-        .await
+    super::client_journal::response_scope(
+        &state.db,
+        super::timing::observation::CAPTURE_OTLP.scope(state.captures_otlp(), dispatch),
+    )
+    .await
 }
 
 async fn stream_dispatch_scoped(state: Arc<GatewayState>, input: DispatchInput) -> Response {
@@ -7765,7 +7784,9 @@ fn record_candidate_failure(
     error: &GatewayError,
     options: super::upstream::RequestWireOptions,
 ) {
-    if super::upstream::is_local_request_policy_rejection(error, options) {
+    if error.is_local_dispatch_rejection()
+        || super::upstream::is_local_request_policy_rejection(error, options)
+    {
         return;
     }
     if let GatewayError::Upstream { status: 429, .. } = error {
@@ -7944,8 +7965,8 @@ fn spawn_failed_stream_audit(state: Arc<GatewayState>, audit: FailedStreamAudit<
     let kind = classify(error);
     let audit_tasks = state.audit_tasks();
     audit_tasks.spawn(async move {
-        repo::log_request(
-            state.db.pool(),
+        repo::log_request_with_client(
+            &state.db,
             repo::RequestLog {
                 session_id: Some(&session_id),
                 client: client.as_deref(),
@@ -7973,6 +7994,7 @@ fn spawn_failed_stream_audit(state: Arc<GatewayState>, audit: FailedStreamAudit<
                 attempts_json: attempts_json.as_deref(),
                 route: Default::default(),
             },
+            None,
         )
         .await
     });

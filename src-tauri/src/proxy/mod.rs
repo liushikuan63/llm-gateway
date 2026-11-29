@@ -1,3 +1,4 @@
+pub(crate) mod client_journal;
 pub mod control_modes;
 pub mod dedup;
 pub(crate) mod dispatch_target;

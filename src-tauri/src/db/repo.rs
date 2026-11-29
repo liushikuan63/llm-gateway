@@ -2241,6 +2241,43 @@ pub async fn log_request_with_usage(
     log_request_internal(pool, Utc::now().timestamp(), log, Some(usage), None).await
 }
 
+// The two domains cannot be requested together, and native keeps its own predicate.
+enum JournalLink<'a> {
+    NativeExact {
+        scope_id: &'a str,
+        attempt_id: &'a str,
+    },
+    Ordinary {
+        scope_id: &'a str,
+        attempt_ids: &'a [String],
+    },
+}
+
+/// The request owner and all explicit attempts join this exact INSERT transaction.
+pub(crate) async fn log_request_with_client(
+    db: &crate::db::Db,
+    log: RequestLog<'_>,
+    usage: Option<&[UsageEntry]>,
+) -> Result<()> {
+    let context = crate::proxy::client_journal::current();
+    // A foreign owner is invalid even if no dispatch ID has been committed yet.
+    if context.as_ref().is_some_and(|owner| !owner.belongs_to(db)) {
+        return Err(crate::error::GatewayError::LocalDispatchRejected);
+    }
+    let ids = context
+        .as_ref()
+        .map(|owner| owner.attempt_ids())
+        .unwrap_or_default();
+    let link = context
+        .as_ref()
+        .filter(|_| !ids.is_empty())
+        .map(|owner| JournalLink::Ordinary {
+            scope_id: owner.scope_id(),
+            attempt_ids: &ids,
+        });
+    log_request_internal(db.pool(), Utc::now().timestamp(), log, usage, link).await
+}
+
 /// Persist the native audit, daily usage, and dispatch link in one transaction.
 pub(crate) async fn log_native_request_with_journal(
     pool: &SqlitePool,
@@ -2254,7 +2291,10 @@ pub(crate) async fn log_native_request_with_journal(
         Utc::now().timestamp(),
         log,
         Some(usage),
-        Some((scope_id, attempt_id)),
+        Some(JournalLink::NativeExact {
+            scope_id,
+            attempt_id,
+        }),
     )
     .await
 }
@@ -2274,7 +2314,7 @@ async fn log_request_internal(
     ts: i64,
     log: RequestLog<'_>,
     usage: Option<&[UsageEntry]>,
-    native_link: Option<(&str, &str)>,
+    journal_link: Option<JournalLink<'_>>,
 ) -> Result<()> {
     let mut log = log;
     if log.route.budget_admission.is_none() {
@@ -2413,15 +2453,32 @@ async fn log_request_internal(
     .execute(&mut *tx)
     .await?;
     }
-    if let Some((scope_id, attempt_id)) = native_link {
-        if let Err(error) = client_usage_journal::link_native_audit_in_conn(
-            &mut tx,
-            scope_id,
-            attempt_id,
-            inserted_request.last_insert_rowid(),
-        )
-        .await
-        {
+    if let Some(link) = journal_link {
+        let request_id = inserted_request.last_insert_rowid();
+        let result = match link {
+            JournalLink::NativeExact {
+                scope_id,
+                attempt_id,
+            } => {
+                client_usage_journal::link_native_audit_in_conn(
+                    &mut tx, scope_id, attempt_id, request_id,
+                )
+                .await
+            }
+            JournalLink::Ordinary {
+                scope_id,
+                attempt_ids,
+            } => {
+                client_usage_journal::link_ordinary_audits_in_conn(
+                    &mut tx,
+                    scope_id,
+                    attempt_ids,
+                    request_id,
+                )
+                .await
+            }
+        };
+        if let Err(error) = result {
             tx.rollback().await?;
             return Err(error.into());
         }

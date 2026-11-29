@@ -85,6 +85,10 @@ impl Db {
         })
     }
 
+    pub(crate) fn same_client_usage_runtime(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.client_usage_binding, &other.client_usage_binding)
+    }
+
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }

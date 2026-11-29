@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, GatewayError>;
 
 #[derive(Debug, Error)]
 pub enum GatewayError {
+    #[error("客户端派发记录暂不可用，已停止后续发送")]
+    LocalDispatchRejected,
     #[error("本机参考价预算拒绝：{reason}")]
     BudgetRejected {
         code: &'static str,
@@ -61,6 +63,13 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
+    pub(crate) fn is_local_dispatch_rejection(&self) -> bool {
+        match self {
+            Self::LocalDispatchRejected => true,
+            Self::NoReplay { source } => source.is_local_dispatch_rejection(),
+            _ => false,
+        }
+    }
     pub(crate) fn is_budget_rejection(&self) -> bool {
         match self {
             Self::BudgetRejected { .. } => true,
@@ -121,7 +130,7 @@ impl GatewayError {
     /// 判定该错误是否值得触发降级（换下一个 provider 重试）
     pub fn retryable(&self) -> bool {
         match self {
-            Self::BudgetRejected { .. } => false,
+            Self::LocalDispatchRejected | Self::BudgetRejected { .. } => false,
             Self::FreePolicyRejected { .. } => false,
             GatewayError::NoReplay { .. } => false,
             GatewayError::Upstream { status, .. } => {
@@ -178,6 +187,7 @@ impl GatewayError {
             return StatusCode::SERVICE_UNAVAILABLE;
         }
         match self {
+            Self::LocalDispatchRejected => StatusCode::SERVICE_UNAVAILABLE,
             Self::FreePolicyRejected { .. } => StatusCode::CONFLICT,
             GatewayError::NoReplay { source } => source.http_status(),
             GatewayError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
@@ -222,6 +232,9 @@ impl GatewayError {
 
     /// 转成 OpenAI 兼容错误体
     pub fn to_openai_error(&self) -> serde_json::Value {
+        if self.is_local_dispatch_rejection() {
+            return serde_json::json!({"error":{"message":self.public_message(),"type":"client_usage_journal_unavailable","code":"client_usage_journal_unavailable"}});
+        }
         if let Self::BudgetRejected { code, reason } = self {
             return serde_json::json!({"error":{"message":self.public_message(),"type":code,"code":code,"reason":reason}});
         }
