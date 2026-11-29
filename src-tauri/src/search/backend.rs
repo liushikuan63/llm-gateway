@@ -113,6 +113,7 @@ impl SearchBackend for TavilyBackend {
             .send()
             .await
             .map_err(map_transport)?;
+        let _policy_receipt = super::single_protection::response(&response).await?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -174,6 +175,7 @@ impl SearchBackend for BraveBackend {
             .send()
             .await
             .map_err(map_transport)?;
+        let _policy_receipt = super::single_protection::response(&response).await?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -231,6 +233,7 @@ impl SearchBackend for SearXngBackend {
             .send()
             .await
             .map_err(map_transport)?;
+        let _policy_receipt = super::single_protection::response(&response).await?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -289,10 +292,15 @@ impl SearchBackend for DuckDuckGoBackend {
             .send()
             .await
             .map_err(map_transport)?;
+        let policy_receipt = super::single_protection::response(&response).await?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(status_error(status, &body));
+        }
+        if super::free_aggregate::ddg_challenge(&body) {
+            super::single_protection::challenge(policy_receipt).await?;
+            return Err(SearchError::Malformed("search challenge page".into()));
         }
         Ok(crate::search::parse::duckduckgo_lite(
             &body,
@@ -344,6 +352,7 @@ impl SearchBackend for BingCnBackend {
             .send()
             .await
             .map_err(map_transport)?;
+        let _policy_receipt = super::single_protection::response(&response).await?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {

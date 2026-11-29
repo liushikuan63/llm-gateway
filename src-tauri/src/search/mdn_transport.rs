@@ -176,15 +176,50 @@ impl PostContext<'_> {
                 Failure::Network
             }
         })?;
+        let observed = chrono::Utc::now().timestamp_millis();
+        let response_wait = super::retry_after_fields::single_value(
+            response
+                .headers()
+                .get_all(header::RETRY_AFTER)
+                .iter()
+                .map(|h| h.to_str().ok()),
+        )
+        .and_then(|h| cooldown::retry_after(h, observed));
+        if matches!(response.status().as_u16(), 429 | 503) {
+            self.cooldowns
+                .observe_response(
+                    self.target,
+                    response.status().as_u16(),
+                    response_wait,
+                    false,
+                    observed,
+                )
+                .await
+                .map_err(|_| Failure::Storage)?;
+        }
+        // Ambiguous acknowledged waits cannot be treated as permission to
+        // continue this multi-stage transaction; no duration is invented.
+        if super::retry_after_fields::has_multiple(
+            response
+                .headers()
+                .get_all(header::RETRY_AFTER)
+                .iter()
+                .map(|h| h.to_str().ok()),
+        ) {
+            return Err(Failure::Headers);
+        }
         // Persist a valid acknowledged wait before reading a potentially stalled
         // body. This is source policy metadata, never text/query or entitlement.
         let observed = chrono::Utc::now().timestamp_millis();
         let mut wait = false;
-        if let Some(until) = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| cooldown::retry_after(h, observed))
+        if let Some(until) = super::retry_after_fields::single_value(
+            response
+                .headers()
+                .get_all(header::RETRY_AFTER)
+                .iter()
+                .map(|h| h.to_str().ok()),
+        )
+        .and_then(|h| cooldown::retry_after(h, observed))
         {
             if until > observed {
                 self.cooldowns

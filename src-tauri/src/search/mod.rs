@@ -35,6 +35,7 @@ mod npm_packages;
 pub(crate) mod page_text;
 pub mod parse;
 pub mod resources;
+mod retry_after_fields;
 pub mod stack_exchange;
 pub mod stack_exchange_admission;
 pub mod stack_exchange_scope;
@@ -144,6 +145,9 @@ fn proxy_patch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<S
 pub struct SearchSettingsView {
     /// Process-local request control capability, not provider availability.
     pub manual_search_cancel_supported: bool,
+    /// Opaque generation for pause IPC, captured alongside these settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_scope: Option<String>,
     pub enabled: bool,
     pub backend: SearchBackendKind,
     pub searxng_url: Option<String>,
@@ -217,3 +221,5 @@ pub fn validate(cfg: &SearchConfig) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+pub mod single_protection;

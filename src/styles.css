@@ -96,6 +96,7 @@ button.primary:hover { background: #38bdf8; }
 button.danger { color: var(--err); border-color: #4c1d24; }
 button.ghost { background: transparent; }
 button:disabled { opacity: .45; cursor: not-allowed; }
+.manual-source-pauses button[aria-disabled="true"] { opacity: .65; cursor: progress; }
 
 input, select, textarea {
   font-family: inherit;

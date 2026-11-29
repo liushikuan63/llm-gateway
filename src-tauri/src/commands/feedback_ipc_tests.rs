@@ -286,6 +286,8 @@ impl OwnedIpc {
                 create_snapshot,
                 apply_snapshot,
                 get_search_settings,
+                get_search_source_pauses,
+                resume_search_source_pause,
                 recover_stack_overflow_unsent,
                 update_search_settings,
                 update_config,
@@ -1593,6 +1595,175 @@ fn invoke_search_view(
         },
     )
     .map(|value| value.deserialize::<Value>().unwrap())
+}
+
+#[test]
+fn search_pause_commands_bind_settings_scope_across_mock_windows() {
+    use crate::{
+        config::{SearchBackendKind, SearchConfig},
+        search::{
+            cooldown::{Cooldowns, PauseReason},
+            single_protection,
+        },
+    };
+
+    const A: &str = "http://127.0.0.1:19181";
+    const B: &str = "http://127.0.0.1:19182";
+    let h = OwnedIpc::new();
+    let other = tauri::WebviewWindowBuilder::new(&h._app, "other-pause", Default::default())
+        .build()
+        .unwrap();
+    let state = h._app.state::<AppState>();
+    let select = |base: &str| {
+        let mut next = state.config.read().clone();
+        next.search.enabled = true;
+        next.search.backend = SearchBackendKind::SearXng;
+        next.search.searxng_url = Some(base.to_owned());
+        // Use the real publication/lock order with no filesystem or network I/O.
+        commit_config_with(
+            &state.config,
+            ConfigCommit::SearchSettings(&next, None, None),
+            |_| Ok(()),
+            |cfg| state.gateway.update_cfg(cfg.clone()),
+        )
+        .unwrap();
+    };
+    let target = |base: &str| {
+        single_protection::target(&SearchConfig {
+            backend: SearchBackendKind::SearXng,
+            searxng_url: Some(base.to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let store = Cooldowns::new(h.db.clone());
+    tauri::async_runtime::block_on(async {
+        store.pause(target(A), PauseReason::Http429).await.unwrap();
+        store.pause(target(B), PauseReason::Http503).await.unwrap();
+    });
+    let rows = || {
+        tauri::async_runtime::block_on(async {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT key,value,updated_at FROM meta WHERE key LIKE '%.pause.v1' ORDER BY key",
+            )
+            .fetch_all(h.db.pool())
+            .await
+            .unwrap()
+        })
+    };
+    let original = rows();
+    assert_eq!(original.len(), 2);
+    select(A);
+    let settings_a = h.invoke("get_search_settings", json!({})).unwrap();
+    assert_eq!(settings_a["searxng_url"], A);
+    let scope_a = &settings_a["pause_scope"];
+    let before = h
+        .invoke("get_search_source_pauses", json!({"pauseScope":scope_a}))
+        .unwrap();
+    assert_eq!(before[0]["reason"], "http_429");
+    select(B);
+    let settings_b = invoke_search_view(&other, "get_search_settings", json!({})).unwrap();
+    assert_eq!(settings_b["searxng_url"], B);
+    let scope_b = &settings_b["pause_scope"];
+    let current = invoke_search_view(
+        &other,
+        "get_search_source_pauses",
+        json!({"pauseScope":scope_b}),
+    )
+    .unwrap();
+    assert_eq!(current[0]["reason"], "http_503");
+    assert_eq!(
+        h.invoke("get_search_source_pauses", json!({"pauseScope":scope_a})),
+        Err(json!("search_configuration_changed")),
+        "an older settings view must never read the new physical target's pause row"
+    );
+    assert!(scope_a.is_string() && scope_b.is_string());
+    assert_ne!(scope_a, scope_b);
+    assert_eq!(
+        h.invoke("get_search_source_pauses", json!({})),
+        Err(json!("search_pause_scope_required"))
+    );
+    let resume_args = |scope: &Value, revision: &Value| json!({"pauseScope":scope,"source":"sear_xng","revision":revision});
+    assert_eq!(
+        h.invoke(
+            "resume_search_source_pause",
+            resume_args(scope_a, &current[0]["revision"])
+        ),
+        Err(json!("search_configuration_changed")),
+        "the latest row revision cannot replace the caller's settings scope"
+    );
+    assert_eq!(
+        h.invoke(
+            "resume_search_source_pause",
+            json!({"source":"sear_xng","revision":current[0]["revision"]})
+        ),
+        Err(json!("search_pause_scope_required"))
+    );
+    assert_eq!(rows(), original);
+
+    select(A);
+    let restored = h.invoke("get_search_settings", json!({})).unwrap();
+    let restored_scope = &restored["pause_scope"];
+    assert_ne!(
+        scope_a, restored_scope,
+        "A→B→A must not restore the first epoch"
+    );
+    assert_eq!(
+        h.invoke(
+            "resume_search_source_pause",
+            resume_args(scope_a, &before[0]["revision"])
+        ),
+        Err(json!("search_configuration_changed"))
+    );
+    assert_eq!(rows(), original);
+    let fresh = h
+        .invoke(
+            "get_search_source_pauses",
+            json!({"pauseScope":restored_scope}),
+        )
+        .unwrap();
+    assert_eq!(
+        fresh, before,
+        "configuration changes alone cannot clear persisted pauses"
+    );
+    assert_eq!(
+        h.invoke(
+            "resume_search_source_pause",
+            json!({"pauseScope":restored_scope,"source":"brave","revision":fresh[0]["revision"]})
+        ),
+        Err(json!("search_pause_source_not_selected"))
+    );
+    let args = resume_args(restored_scope, &fresh[0]["revision"]);
+    let recovered = h
+        .invoke("resume_search_source_pause", args.clone())
+        .unwrap();
+    assert_eq!(recovered["state"], "not_paused");
+    assert_ne!(recovered["revision"], fresh[0]["revision"]);
+    assert_eq!(
+        h.invoke("resume_search_source_pause", args),
+        Err(json!("search_pause_recovery_conflict_or_unavailable"))
+    );
+    let final_rows = rows();
+    assert_eq!(final_rows.len(), 2);
+    assert_eq!(
+        final_rows
+            .iter()
+            .zip(&original)
+            .filter(|(new, old)| new == old)
+            .count(),
+        1
+    );
+    select(B);
+    let scope = invoke_search_view(&other, "get_search_settings", json!({})).unwrap();
+    assert_eq!(
+        invoke_search_view(
+            &other,
+            "get_search_source_pauses",
+            json!({"pauseScope":scope["pause_scope"]})
+        )
+        .unwrap(),
+        current
+    );
 }
 
 fn manual_search_ready(h: &OwnedIpc, id: &str) {

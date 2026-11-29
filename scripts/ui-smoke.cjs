@@ -251,14 +251,17 @@ async function fixture({ empty = false, configFailure = false, providerFailure =
   ];
   window.__fixtureSearchKey = { masked: "tvly-****-abc", configured: true };  // 搜索设置快照。`get_search_settings` 与 `update_search_settings` 共用它，
   // 这样"保存后重新打开页面设置仍是新值"这条断言才不是自说自话。
+  let searchConfiguration = "", searchGeneration = 0;
   const searchSettings = () => {
     const s = window.__fixtureConfig.search;
+    const snapshot = JSON.stringify(s);
+    if (snapshot !== searchConfiguration) { searchConfiguration = snapshot; searchGeneration++; }
     // 必须与 commands.rs 的 matches!(Tavily | Brave) 同一套口径：
     // 白名单判定，不是「除 DuckDuckGo 外都要 Key」。新加免 Key 后端时
     // 只有白名单写法不会漏 —— 实测踩过：夹具写成 `!== "duckduckgo"`，
     // 必应中国（免 Key）会被误报成需要 Key，断言跟着一起错。
     const needsKey = s.backend === "tavily" || s.backend === "brave";
-    return { enabled: s.enabled, backend: s.backend, searxng_url: s.searxng_url, max_results: s.max_results, timeout_ms: s.timeout_ms, inject_as: s.inject_as, api_key_masked: window.__fixtureSearchKey.masked, has_key: window.__fixtureSearchKey.configured, backend_needs_key: needsKey,query_cache_ttl_secs:s.query_cache_ttl_secs??0,coalesce_queries:s.coalesce_queries??false,source_min_interval_ms:s.source_min_interval_ms??0,free_search_scope:s.free_search_scope??"web",free_search_scopes:["web","npm_packages","hacker_news"],free_search_locale:s.free_search_locale??"source_default",free_search_locales:["source_default","cn_zh","us_en","gb_en"],free_proxy_url:s.free_proxy_url??null,page_text_enabled:s.page_text_enabled??false,resources:{schema_version:1,entries:0,inflight:0,cache_hits:0,cache_misses:0,coalesced:0,queries_started:0,rejected:0} };
+    return { pause_scope: searchGeneration.toString(16).padStart(32, "0"), enabled: s.enabled, backend: s.backend, searxng_url: s.searxng_url, max_results: s.max_results, timeout_ms: s.timeout_ms, inject_as: s.inject_as, api_key_masked: window.__fixtureSearchKey.masked, has_key: window.__fixtureSearchKey.configured, backend_needs_key: needsKey,query_cache_ttl_secs:s.query_cache_ttl_secs??0,coalesce_queries:s.coalesce_queries??false,source_min_interval_ms:s.source_min_interval_ms??0,free_search_scope:s.free_search_scope??"web",free_search_scopes:["web","npm_packages","hacker_news"],free_search_locale:s.free_search_locale??"source_default",free_search_locales:["source_default","cn_zh","us_en","gb_en"],free_proxy_url:s.free_proxy_url??null,page_text_enabled:s.page_text_enabled??false,resources:{schema_version:1,entries:0,inflight:0,cache_hits:0,cache_misses:0,coalesced:0,queries_started:0,rejected:0} };
   };
   window.__fixtureSaved = [];
   if (empty) window.__fixtureProviders = [];
@@ -3139,6 +3142,8 @@ if (require.main === module) (async () => {
       if(focus==='shell-endpoint-read') {await require('./shell-endpoint-read-ui.cjs').verifyShellEndpointRead(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log('UI_FOCUS_OK: shell-endpoint-read');return;}
       if(focus==='help-menu-keyboard') {const proof=await require('./help-menu-ui.cjs').verifyHelpMenu(browser,baseUrl,output);assert.equal(proof.passed,true);console.log('UI_FOCUS_OK: help-menu-keyboard');return;}
       if(focus==='stack-overflow') {await require('./stack-overflow-ui.cjs').verifyStackOverflow(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log('UI_FOCUS_OK: stack-overflow');return;}
+      if(focus==='search-pause-keyboard') {await require('./search-pause-keyboard-ui.cjs').verifySearchPauseKeyboard(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log('UI_FOCUS_OK: search-pause-keyboard');return;}
+      if(focus==='search-pause-scope') {await require('./search-pause-scope-ui.cjs').verifySearchPauseScope(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log('UI_FOCUS_OK: search-pause-scope');return;}
       if(focus==='search-settings-read-state') {await require('./search-settings-read-state-ui.cjs').verifySearchSettingsReadState(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log('UI_FOCUS_OK: search-settings-read-state');return;}
       if(focus==='local-config-read-state') {assert.equal(process.env.LLMGW_UI_ASSETS,'dist','local-config-read-state requires production dist');await require('./local-config-read-state-ui.cjs').verifyLocalConfigReadState(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log('UI_FOCUS_OK: local-config-read-state');return;}
       if (focus === "s6-v2-owned") {
@@ -3333,6 +3338,8 @@ if (require.main === module) (async () => {
     await require('./cli-readback-ui.cjs').verifyCliReadback(browser,baseUrl,output,errors,fixture);
     await require('./manual-search-cancel-ui.cjs').verifyManualSearchCancel(browser,baseUrl,output,errors,fixture);
     await require('./search-settings-read-state-ui.cjs').verifySearchSettingsReadState(browser,baseUrl,output,errors,fixture);
+    await require('./search-pause-keyboard-ui.cjs').verifySearchPauseKeyboard(browser,baseUrl,output,errors,fixture);
+    await require('./search-pause-scope-ui.cjs').verifySearchPauseScope(browser,baseUrl,output,errors,fixture);
     if (process.env.LLMGW_UI_ASSETS === "dist") {
       await require('./local-config-read-state-ui.cjs').verifyLocalConfigReadState(browser,baseUrl,output,errors,fixture);
       await require("./search-settings-save-ui.cjs").verifySearchSettingsSave(browser, baseUrl, path.join(output, "search-settings-save"), errors, fixture);

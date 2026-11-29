@@ -708,6 +708,8 @@ async fn 含_tool_calls_的响应不被缓存() {
 /// 这里刻意走 `failed` 那条：本机 SearXNG 夹具按真实 GET 路径与查询参数
 /// 返回 503，并统计实际调用。显式选择 SearXNG，不能只填实例 URL 后仍用
 /// 默认 DuckDuckGo，让测试结果取决于公网是否可达。
+/// 无可信 Retry-After 的 503 会持久暂停该搜索源；第二次预取被准入拦住，
+/// 仍必须标为 failed 并绕过 LLM 响应缓存，但不能再次请求已暂停的搜索源。
 #[tokio::test]
 async fn 触发过搜索预取的请求不被缓存() {
     let search_calls = Arc::new(AtomicUsize::new(0));
@@ -768,12 +770,40 @@ async fn 触发过搜索预取的请求不被缓存() {
         Some("search_injected")
     );
 
-    // 第二次也不能命中
+    h.gateway
+        .search_resources
+        .drain_source_writes(Duration::from_secs(2))
+        .await
+        .unwrap();
+    let search_cfg = h.gateway.cfg_snapshot().search;
+    let scope = h.gateway.search_resources.pause_scope(&search_cfg).unwrap();
+    let paused = h
+        .gateway
+        .search_resources
+        .manual_pauses(&search_cfg, &scope)
+        .await
+        .unwrap();
+    assert_eq!(paused.len(), 1);
+    assert_eq!(paused[0].source, "sear_xng");
+    assert_eq!(paused[0].state, "paused");
+    assert_eq!(
+        paused[0].reason,
+        Some(llm_gateway_lib::search::cooldown::PauseReason::Http503)
+    );
+    assert!(paused[0].can_resume && paused[0].revision.is_some());
+
+    // 第二次预取因同一持久暂停而失败，模型响应仍须绕过缓存。
     let second = post_chat(&h.base_url, "auto", msgs.clone()).await;
-    assert_ne!(
+    assert_eq!(second.status(), reqwest::StatusCode::OK);
+    assert_eq!(header(&second, "x-route-search").as_deref(), Some("failed"));
+    assert_eq!(
         header(&second, "x-cache").as_deref(),
-        Some("HIT"),
-        "搜索碰过的请求永远不该命中"
+        Some("BYPASS"),
+        "被搜索准入拒绝的预取仍须显式绕过响应缓存"
+    );
+    assert_eq!(
+        header(&second, "x-cache-reason").as_deref(),
+        Some("search_injected")
     );
     assert_eq!(
         h.upstream.calls.load(Ordering::SeqCst),
@@ -782,9 +812,19 @@ async fn 触发过搜索预取的请求不被缓存() {
     );
     assert_eq!(
         search_calls.load(Ordering::SeqCst),
-        2,
-        "两次都必须调用本机搜索夹具，不能依赖公网或跳过搜索"
+        1,
+        "第一次真实 503 后应保持来源暂停，第二次不能再发送搜索 GET"
     );
+    let after = h
+        .gateway
+        .search_resources
+        .manual_pauses(&search_cfg, &scope)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].state, "paused");
+    assert_eq!(after[0].revision, paused[0].revision);
+    assert_eq!(after[0].reason, paused[0].reason);
     search_task.abort();
     let _ = search_task.await;
 }

@@ -6399,7 +6399,11 @@ fn state_config_endpoint(
 pub async fn get_search_settings(
     state: State<'_, AppState>,
 ) -> Result<crate::search::SearchSettingsView, String> {
-    let cfg = state.config.read().clone();
+    let (cfg, pause_scope) = {
+        let cfg = state.config.read();
+        let scope = state.gateway.search_resources.pause_scope(&cfg.search);
+        (cfg.clone(), scope)
+    };
     let api_key_masked = match repo::get_secret(state.db.pool(), repo::SECRET_SEARCH_API_KEY).await
     {
         Ok(Some(encoded)) => crypto::decrypt(&encoded)
@@ -6421,6 +6425,7 @@ pub async fn get_search_settings(
     let free_search_scopes = state.gateway.search_resources.supported_scopes();
     Ok(crate::search::SearchSettingsView {
         manual_search_cancel_supported: true,
+        pause_scope,
         enabled: cfg.search.enabled,
         backend: cfg.search.backend,
         // 先算再挪：`searxng_url` 是 `Option<String>`，移走之后
@@ -7268,4 +7273,38 @@ pub async fn recover_stack_overflow_unsent(
     })
     .await
     .map_err(|_| "stack_overflow_recovery_outcome_unknown".to_owned())?
+}
+
+/// Trusted local management only; these handlers never issue a search.
+#[tauri::command]
+pub async fn get_search_source_pauses(
+    state: State<'_, AppState>,
+    pause_scope: Option<String>,
+) -> Result<Vec<crate::search::cooldown::PauseView>, String> {
+    let scope = pause_scope
+        .as_deref()
+        .ok_or("search_pause_scope_required")?;
+    let cfg = state.config.read().search.clone();
+    state
+        .gateway
+        .search_resources
+        .manual_pauses(&cfg, scope)
+        .await
+}
+#[tauri::command]
+pub async fn resume_search_source_pause(
+    state: State<'_, AppState>,
+    pause_scope: Option<String>,
+    source: String,
+    revision: String,
+) -> Result<crate::search::cooldown::PauseView, String> {
+    let scope = pause_scope
+        .as_deref()
+        .ok_or("search_pause_scope_required")?;
+    let cfg = state.config.read().search.clone();
+    state
+        .gateway
+        .search_resources
+        .resume_manual_pause(&cfg, scope, &source, &revision)
+        .await
 }

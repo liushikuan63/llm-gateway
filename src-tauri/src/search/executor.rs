@@ -236,7 +236,36 @@ async fn execute_selected_with_resources(
             })
             .await;
     }
-    execute_selected(http, cfg, key, query, selected).await
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(cfg.timeout_ms.clamp(500, 60_000));
+    execute_single_protected(http, cfg, key, query, selected, resources, deadline).await
+}
+
+/// Both consumers share source admission and one absolute search deadline.
+/// Fresh manual probes bypass query reuse, never persisted source restrictions.
+async fn execute_single_protected(
+    http: &reqwest::Client,
+    cfg: &SearchConfig,
+    key: Option<&str>,
+    query: &SearchQuery,
+    selected: Option<SelectedBackend>,
+    resources: &crate::search::resources::SearchResources,
+    deadline: tokio::time::Instant,
+) -> SearchOutcome {
+    let Some(store) = resources.cooldowns() else {
+        return SearchOutcome::failed(cfg.backend, "search_pause_storage_required");
+    };
+    let protected = super::single_protection::run(cfg, store, async {
+        Ok(execute_selected(http, cfg, key, query, selected).await)
+    });
+    match tokio::time::timeout_at(deadline, protected).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => SearchOutcome::failed(
+            cfg.backend,
+            "search_source_paused_or_protection_unavailable",
+        ),
+        Err(_) => SearchOutcome::failed(cfg.backend, format!("搜索超时（{}ms）", cfg.timeout_ms)),
+    }
 }
 
 /// Shared protected consumer: both automatic prefetch and fresh manual probes.
@@ -602,8 +631,10 @@ async fn test_backend_selected(
     resources: &crate::search::resources::SearchResources,
     selected: Option<SelectedBackend>,
 ) -> SearchOutcome {
-    let search_deadline = tokio::time::Instant::now()
-        + Duration::from_millis(cfg.timeout_ms.clamp(500, 60_000)).min(Duration::from_secs(10));
+    let started = tokio::time::Instant::now();
+    let search_timeout = Duration::from_millis(cfg.timeout_ms.clamp(500, 60_000));
+    let single_deadline = started + search_timeout;
+    let search_deadline = started + search_timeout.min(Duration::from_secs(10));
     let query = SearchQuery {
         text: crate::search::query_from(text, query_limit(cfg)),
         max_results: cfg.normalized_max_results(),
@@ -624,16 +655,20 @@ async fn test_backend_selected(
     } else {
         None
     };
-    let cooldowns = resources.cooldowns();
-    let mut outcome = execute_selected_guarded(
-        owned.as_ref().unwrap_or(http),
-        cfg,
-        key,
-        &query,
-        selected,
-        cooldowns.as_ref(),
-    )
-    .await;
+    let mut outcome = if cfg.backend == SearchBackendKind::FreeAggregate {
+        let cooldowns = resources.cooldowns();
+        execute_selected_guarded(
+            owned.as_ref().unwrap_or(http),
+            cfg,
+            key,
+            &query,
+            selected,
+            cooldowns.as_ref(),
+        )
+        .await
+    } else {
+        execute_single_protected(http, cfg, key, &query, selected, resources, single_deadline).await
+    };
     if cfg.page_text_enabled && !outcome.results.is_empty() {
         let read =
             super::page_text::enrich(cfg, &outcome.results, Some(resources), search_deadline).await;
@@ -2587,3 +2622,287 @@ mod locale_tests;
 #[cfg(test)]
 #[path = "stack_exchange_routing_tests.rs"]
 mod stack_exchange_routing_tests;
+
+#[cfg(test)]
+mod single_protection_regression_tests {
+    use super::*;
+    use crate::{db::Db, search::resources::SearchResources};
+    use axum::{extract::OriginalUri, http::StatusCode, routing::get, Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    struct OwnedSingle {
+        db: Db,
+        resources: SearchResources,
+        cfg: SearchConfig,
+        http: reqwest::Client,
+        calls: Arc<Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+    impl OwnedSingle {
+        async fn new(status: StatusCode) -> Self {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let capture = calls.clone();
+            let app = Router::new().route("/search", get(move |OriginalUri(uri): OriginalUri| {
+                let capture = capture.clone();
+                async move {
+                    capture.lock().unwrap().push(uri.query().unwrap_or_default().to_owned());
+                    (status, Json(json!({"results":[{"title":"owned search", "url":"https://owned-result.invalid/item", "content":"owned metadata", "score":1.0}]})))
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("owned loopback bind");
+            let origin = format!(
+                "http://{}",
+                listener.local_addr().expect("owned loopback address")
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("owned loopback serve");
+            });
+            let db = Db::connect_in_memory()
+                .await
+                .expect("owned single-source database");
+            assert_eq!(
+                db.pool().options().get_max_connections(),
+                1,
+                "owned memory pool must have one permit"
+            );
+            let cfg = SearchConfig {
+                enabled: true,
+                backend: SearchBackendKind::SearXng,
+                searxng_url: Some(origin),
+                timeout_ms: 500,
+                source_min_interval_ms: 0,
+                query_cache_ttl_secs: 60,
+                coalesce_queries: true,
+                page_text_enabled: false,
+                ..Default::default()
+            };
+            Self {
+                resources: SearchResources::with_database(cfg.clone(), db.clone()),
+                db,
+                cfg,
+                http: reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("owned no-proxy client"),
+                calls,
+                server,
+            }
+        }
+        fn count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+        async fn manual(&self, text: &str) -> Result<SearchOutcome, tokio::time::error::Elapsed> {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                test_backend_with_resources(&self.http, &self.cfg, None, text, &self.resources),
+            )
+            .await
+        }
+        async fn finish(self, errors: &mut Vec<String>) -> Value {
+            let drain = self
+                .resources
+                .drain_source_writes(Duration::from_secs(2))
+                .await;
+            if let Err(error) = &drain {
+                errors.push(format!("owned single-source drain: {error}"));
+            }
+            self.server.abort();
+            let stopped = matches!(tokio::time::timeout(Duration::from_secs(2), self.server).await, Ok(Err(error)) if error.is_cancelled());
+            if !stopped {
+                errors.push("owned single-source listener did not stop".into());
+            }
+            let pool = self.db.pool();
+            let closed = tokio::time::timeout(Duration::from_secs(10), async {
+                let maximum = pool.options().get_max_connections();
+                let mut held = Vec::new();
+                for _ in 0..maximum {
+                    held.push(pool.acquire().await.map_err(|e| e.to_string())?);
+                }
+                for connection in held {
+                    connection.close().await.map_err(|e| e.to_string())?;
+                }
+                pool.close().await;
+                if !pool.is_closed() || pool.size() != 0 {
+                    return Err("owned single-source pool not empty".to_string());
+                }
+                Ok::<u32, String>(maximum)
+            })
+            .await;
+            let explicit = match closed {
+                Ok(Ok(n)) => Some(n),
+                Ok(Err(e)) => {
+                    errors.push(e);
+                    None
+                }
+                Err(_) => {
+                    errors.push("owned single-source close deadline".into());
+                    None
+                }
+            };
+            json!({"drainCompleted":drain.is_ok(),"listenerStopped":stopped,"isClosed":pool.is_closed(),"finalSize":pool.size(),"explicitClosedConnections":explicit})
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_single_source_obeys_pause_and_keeps_healthy_probes_fresh() {
+        let mut targets = Vec::new();
+        let mut fixtures = Vec::new();
+        let mut controls = Vec::new();
+        for paused in [true, false] {
+            let owned = OwnedSingle::new(if paused {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            })
+            .await;
+            let first = owned.manual("owned first manual query").await;
+            let second = owned
+                .manual(if paused {
+                    "owned distinct second manual query"
+                } else {
+                    "owned first manual query"
+                })
+                .await;
+            let scope = owned
+                .resources
+                .pause_scope(&owned.cfg)
+                .expect("owned pause scope");
+            let rows = owned.resources.manual_pauses(&owned.cfg, &scope).await;
+            if rows.is_err() {
+                fixtures.push("owned manual pause state read failed".into());
+            }
+            let state = rows.as_ref().ok().and_then(|v| v.first()).map(|v| v.state);
+            let calls = owned.count();
+            if paused {
+                if calls != 1 {
+                    targets.push(
+                        "manual pause must block a distinct second physical request".to_string(),
+                    );
+                }
+                if state != Some("paused") {
+                    targets.push("manual 429 must persist a recoverable pause".to_string());
+                }
+                if !first.as_ref().is_ok_and(|o| o.error.is_some())
+                    || !second.as_ref().is_ok_and(|o| o.error.is_some())
+                {
+                    targets.push("manual paused outcomes must remain failures".to_string());
+                }
+            } else if calls != 2
+                || !first
+                    .as_ref()
+                    .is_ok_and(|o| o.error.is_none() && o.hits == 1)
+                || !second
+                    .as_ref()
+                    .is_ok_and(|o| o.error.is_none() && o.hits == 1)
+                || state != Some("not_paused")
+            {
+                fixtures.push("healthy fresh manual positive control failed".into());
+            }
+            let observation = json!({"pausedControl":paused,"physicalCalls":calls,"pauseState":state,
+                "firstError":first.as_ref().ok().and_then(|o|o.error.as_deref()),"secondError":second.as_ref().ok().and_then(|o|o.error.as_deref()),
+                "firstTimedOutExternally":first.is_err(),"secondTimedOutExternally":second.is_err()});
+            let cleanup = owned.finish(&mut fixtures).await;
+            controls.push(json!({"observation":observation,"cleanup":cleanup}));
+        }
+        eprintln!(
+            "R163_MANUAL_SOURCE_PROTECTION {}",
+            json!({"test":"manual_single_source_obeys_pause_and_keeps_healthy_probes_fresh",
+            "assertionsPassed":targets.is_empty()&&fixtures.is_empty(),"targetFailures":targets,"fixtureErrors":fixtures,"controls":controls})
+        );
+        assert!(
+            fixtures.is_empty(),
+            "R163 manual source fixture cleanup failed: {fixtures:?}"
+        );
+        assert!(
+            targets.is_empty(),
+            "R163 manual source protection regression: {targets:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_source_database_admission_obeys_total_deadline_for_both_consumers() {
+        let mut targets = Vec::new();
+        let mut fixtures = Vec::new();
+        let mut controls = Vec::new();
+        for manual in [false, true] {
+            let owned = OwnedSingle::new(StatusCode::OK).await;
+            let held = owned
+                .db
+                .pool()
+                .acquire()
+                .await
+                .expect("owned sole database permit");
+            let query = SearchQuery {
+                text: "owned deadline query".into(),
+                max_results: 3,
+            };
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+                if manual {
+                    test_backend_with_resources(
+                        &owned.http,
+                        &owned.cfg,
+                        None,
+                        &query.text,
+                        &owned.resources,
+                    )
+                    .await
+                } else {
+                    execute_with_resources(&owned.http, &owned.cfg, None, &query, &owned.resources)
+                        .await
+                }
+            })
+            .await;
+            let elapsed = started.elapsed().as_millis();
+            let blocked_calls = owned.count();
+            if !outcome
+                .as_ref()
+                .is_ok_and(|o| o.error.as_deref().is_some_and(|e| e.contains("搜索超时")))
+            {
+                targets.push(format!("manual={manual}: database admission must finish within the configured search deadline"));
+            }
+            if blocked_calls != 0 {
+                targets.push(format!(
+                    "manual={manual}: held database admission must send zero HTTP requests"
+                ));
+            }
+            // Retain the only database permit until the complete result above is observed.
+            drop(held);
+            let positive = owned
+                .manual("owned available database positive query")
+                .await;
+            if !positive
+                .as_ref()
+                .is_ok_and(|o| o.error.is_none() && o.hits == 1)
+                || owned.count() != blocked_calls + 1
+            {
+                fixtures.push(format!(
+                    "manual={manual}: released-database positive control failed"
+                ));
+            }
+            let observation = json!({"manual":manual,"configuredTimeoutMs":500,"externalBoundMs":2000,
+                "elapsedMs":elapsed,"externalTimeout":outcome.is_err(),"error":outcome.as_ref().ok().and_then(|o|o.error.as_deref()),
+                "blockedPhysicalCalls":blocked_calls,"positivePhysicalCalls":owned.count()-blocked_calls,"positiveSucceeded":positive.as_ref().is_ok_and(|o|o.error.is_none()&&o.hits==1)});
+            let cleanup = owned.finish(&mut fixtures).await;
+            controls.push(json!({"observation":observation,"cleanup":cleanup}));
+        }
+        eprintln!(
+            "R163_SINGLE_SOURCE_DEADLINE {}",
+            json!({"test":"single_source_database_admission_obeys_total_deadline_for_both_consumers",
+            "assertionsPassed":targets.is_empty()&&fixtures.is_empty(),"targetFailures":targets,"fixtureErrors":fixtures,"controls":controls})
+        );
+        assert!(
+            fixtures.is_empty(),
+            "R163 single-source deadline fixture cleanup failed: {fixtures:?}"
+        );
+        assert!(
+            targets.is_empty(),
+            "R163 single-source deadline regression: {targets:?}"
+        );
+    }
+}

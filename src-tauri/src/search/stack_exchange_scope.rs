@@ -140,7 +140,10 @@ impl StackResources {
             // Keep this strong entry until retirement ACK. Cancellation during
             // the await leaves it available for a later drain to finish; no
             // orphan metadata owner or detached HTTP producer is created.
-            entry.sender.retire().await;
+            entry.sender.retire().await.map_err(|_| Failed {
+                kind: FailureKind::Admission(Block::InvalidState),
+                dispatch: Dispatch::NotStarted,
+            })?;
         }
         let sender = Arc::new(ProtectedSender::with_min_interval(
             self.db.clone(),
@@ -181,12 +184,13 @@ impl StackResources {
     }
     /// Drain existing producers only, not a permanent ban on later explicit
     /// work after a Gateway restart. Callers own the total drain deadline.
-    pub async fn drain(&self) {
+    pub async fn drain(&self) -> Result<(), String> {
         let mut cached = self.cached.lock().await;
         if let Some(entry) = cached.as_ref() {
-            entry.sender.retire().await;
+            entry.sender.retire().await?;
         }
         *cached = None;
+        Ok(())
     }
 }
 
@@ -301,7 +305,7 @@ mod tests {
             })
         ));
         assert!(b.is_active().await);
-        store.drain().await;
+        store.drain().await.unwrap();
         assert!(!b.is_active().await);
         let c = store.sender(None, 3_600_000).await.unwrap();
         assert!(!Arc::ptr_eq(&b, &c));

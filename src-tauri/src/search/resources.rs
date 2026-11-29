@@ -434,14 +434,14 @@ struct Entry {
 }
 struct Flight {
     id: Arc<()>,
-    epoch: Arc<()>,
+    epoch: Arc<uuid::Uuid>,
     key: Key,
     future: Shared<BoxFuture<'static, SearchOutcome>>,
     waiters: AtomicUsize,
 }
 struct State {
     cfg: SearchConfig,
-    epoch: Arc<()>,
+    epoch: Arc<uuid::Uuid>,
     cache: HashMap<Key, Entry>,
     lru: VecDeque<Key>,
     active: Vec<Arc<Flight>>,
@@ -485,7 +485,7 @@ impl SearchResources {
             egress: Arc::new(super::egress::ClientPool::default()),
             state: Arc::new(Mutex::new(State {
                 cfg,
-                epoch: Arc::new(()),
+                epoch: Arc::new(uuid::Uuid::new_v4()),
                 cache: HashMap::new(),
                 lru: VecDeque::new(),
                 active: Vec::new(),
@@ -529,7 +529,7 @@ impl SearchResources {
         // retirement retains the cached strong producer for a later drain.
         tokio::time::timeout(deadline, async {
             if let Some(source) = &self.stack_exchange {
-                source.drain().await;
+                source.drain().await?;
             }
             if let Some(source) = &self.cooldowns {
                 source
@@ -595,7 +595,7 @@ impl SearchResources {
         let changed_proxy = state.cfg.free_proxy_url != cfg.free_proxy_url;
         if state.cfg != *cfg {
             state.cfg = cfg.clone();
-            state.epoch = Arc::new(());
+            state.epoch = Arc::new(uuid::Uuid::new_v4());
             state.cache.clear();
             state.lru.clear();
         }
@@ -747,5 +747,95 @@ impl SearchResources {
         let mut value = flight.future.clone().await;
         value.reuse = Some(reuse);
         value
+    }
+}
+
+impl SearchResources {
+    /// The opaque identifier travels with a settings view, not with a row revision.
+    pub fn pause_scope(&self, cfg: &SearchConfig) -> Option<String> {
+        self.cooldowns.as_ref()?;
+        let state = self.state.lock();
+        (state.cfg == *cfg).then(|| state.epoch.simple().to_string())
+    }
+
+    fn matches_pause_scope(&self, cfg: &SearchConfig, scope: &str) -> bool {
+        let state = self.state.lock();
+        let mut buf = uuid::Uuid::encode_buffer();
+        state.cfg == *cfg && state.epoch.simple().encode_lower(&mut buf) == scope
+    }
+
+    fn pause_targets(cfg: &SearchConfig) -> Result<Vec<super::cooldown::Target>, String> {
+        use super::cooldown::{Source, Target};
+        use crate::config::{FreeSearchScope as S, SearchBackendKind as B};
+        if cfg.backend == B::MdnMcp {
+            return Ok(vec![Target::mdn_mcp()]);
+        }
+        if cfg.backend != B::FreeAggregate {
+            return super::single_protection::target(cfg)
+                .map(|t| vec![t])
+                .map_err(|_| "search_pause_target_invalid".into());
+        }
+        let backend = super::free_aggregate::FreeAggregateBackend::default();
+        let make = |source, base: &str| {
+            Target::new(source, base).map_err(|_| "search_pause_target_invalid".to_owned())
+        };
+        match cfg.free_search_scope {
+            S::Web => Ok(vec![
+                make(Source::BingRss, &backend.bing_base_url)?,
+                make(Source::Duckduckgo, &backend.ddg_base_url)?,
+            ]),
+            S::NpmPackages => Ok(vec![make(Source::NpmRegistry, &backend.npm_base_url)?]),
+            S::HackerNews => Ok(vec![make(Source::HackerNews, &backend.hn_base_url)?]),
+            S::StackOverflow => Ok(vec![Target::stack_overflow()]),
+        }
+    }
+    pub async fn manual_pauses(
+        &self,
+        cfg: &SearchConfig,
+        scope: &str,
+    ) -> Result<Vec<super::cooldown::PauseView>, String> {
+        if !self.matches_pause_scope(cfg, scope) {
+            return Err("search_configuration_changed".into());
+        }
+        let targets = Self::pause_targets(cfg)?;
+        let store = self
+            .cooldowns
+            .as_ref()
+            .ok_or("search_pause_storage_required")?;
+        let mut rows = Vec::new();
+        for target in targets {
+            rows.push(store.pause_view(&target).await);
+        }
+        if !self.matches_pause_scope(cfg, scope) {
+            return Err("search_configuration_changed".into());
+        }
+        Ok(rows)
+    }
+    pub async fn resume_manual_pause(
+        &self,
+        cfg: &SearchConfig,
+        scope: &str,
+        source: &str,
+        revision: &str,
+    ) -> Result<super::cooldown::PauseView, String> {
+        if !self.matches_pause_scope(cfg, scope) {
+            return Err("search_configuration_changed".into());
+        }
+        let target = Self::pause_targets(cfg)?
+            .into_iter()
+            .find(|t| t.source == source)
+            .ok_or("search_pause_source_not_selected")?;
+        let store = self
+            .cooldowns
+            .as_ref()
+            .ok_or("search_pause_storage_required")?;
+        let result = store
+            .resume_pause(&target, revision)
+            .await
+            .map_err(|_| "search_pause_recovery_conflict_or_unavailable".to_owned())?;
+        if !self.matches_pause_scope(cfg, scope) {
+            return Err("search_pause_recovery_outcome_unknown".into());
+        }
+        Ok(result)
     }
 }

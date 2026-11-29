@@ -394,3 +394,16 @@ MDN唯一公开输入Array.prototype.map，无账号／Key／Cookie／模型或�
 
 <!-- local-evidence-publication-boundary -->
 > “本机未发布证据路径”保留原验收资料的定位，但不是源码仓库内链或公开下载；完整收据仍在原工作区，不能因此推断对应验收通过。仓库源码路径、行号、内链及疑似凭据检查均不豁免。
+
+
+## 单源暂停、显式恢复与候选验收边界（R163）
+
+[单源保护上下文](../../src-tauri/src/search/single_protection.rs)把当前物理源的等待和人工暂停放入发送前准入；[响应头观察](../../src-tauri/src/search/backend.rs)先于正文读取。无可靠等待时间的 429、503 和已有挑战页识别会暂停该源；有效 Retry-After 继续形成原有等待。重复字段即使内容相同也不任选一个，不猜测日期或时长。免费聚合、MDN 和 Stack Overflow 复用相同歧义判据；Stack 先保存已观察的零额度、backoff 与未决状态，再尝试暂停写入。退场失败沿 sender、资源容器及 drain 返回，不能清除仍可能写入的强引用。
+
+暂停复用现有 `meta(key,value,updated_at)` 表，每个物理目标使用独立 `.pause.v1` 记录；没有新增表或迁移。[暂停存储](../../src-tauri/src/search/cooldown/pause.rs)保留失败的本机 pending，发送前将等待与暂停放在同一次数据库快照中判断。恢复只接受当前选中来源、当前配置 scope 和准确 revision，CAS 成功也只清除此项人工暂停；已知等待、额度为零与未知请求状态继续生效。配置 A→B→A 会产生不同 scope。写入后发现配置变化时返回 `search_pause_recovery_outcome_unknown`，调用方不得自动重试或宣称当前目标已恢复。
+
+[暂停界面](../../src/components/ManualSourcePauses.tsx)只接受已读回设置的 scope，显示的旧行不能授权恢复。读取和恢复都有同步重复操作防护；处理期间使用 `aria-disabled` 保留键盘焦点。读取等待上限为 30 秒，仅释放界面等待，不取消原生 IPC，不用于恢复写入。超时后保留过期标识，必须显式重读；旧成功回执不能覆盖更新的读取或配置代次。恢复失败先要求重读，结果未知要求重读设置；完成时仅在焦点仍属于原按钮时回到读取按钮。缺 scope 的旧设置只禁暂停操作，普通搜索兼容行为保留。
+
+本候选验收通过[真实回环搜索测试](../../src-tauri/tests/search_source_protection_http.rs)区分无等待暂停、可靠等待、成功发送与物理目标隔离，并以不同 query 排除缓存假绿。持久化证明要求关闭所有自有池后重开同一 WAL。另在 [executor](../../src-tauri/src/search/executor.rs) 核验手动新鲜测试与自动预取都受准入和整体搜索期限约束；数据库等待属于期限，释放占用后必须仍可成功发送。暂停旧写入竞争要求读库返回后重新核对当前 pending revision，避免旧请求覆盖新暂停或复活已恢复状态。上述回归须以实际红/绿输出判定，编译成功不构成行为通过。
+
+[键盘探针](../../scripts/search-pause-keyboard-ui.cjs)覆盖 390/1440、亮/暗、同一事件内双击、受控读超时及迟回隔离；[scope 探针](../../scripts/search-pause-scope-ui.cjs)覆盖旧 scope 拒绝、恢复结果未知，以及实际窄保存 A0→B→A1 后迟到的旧成功读取／恢复回执。浏览器 IPC 夹具不证明原生多窗口、真实来源可达性、共享 IP 配额或供应商服务验收。R162 输出声明准入、R161 普通请求 journal/预算归属、R160 OTLP 与既有搜索窄保存、草稿及焦点合同须在同树门禁中继续通过；本节不关闭 SEARCH 或其他主验收包。

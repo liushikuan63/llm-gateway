@@ -70,6 +70,7 @@ pub struct Report {
 }
 pub struct ProtectedSender {
     gate: Admission,
+    cooldowns: std::sync::Arc<super::cooldown::Cooldowns>,
     http: reqwest::Client,
     endpoint: reqwest::Url,
     active: RwLock<bool>,
@@ -82,6 +83,7 @@ impl ProtectedSender {
         proxy: Option<&str>,
         interval_ms: u32,
     ) -> Result<Self, Failed> {
+        let cooldowns = super::cooldown::Cooldowns::new(db.clone());
         let gate = Admission::with_min_interval(db, interval_ms).map_err(|kind| Failed {
             kind: FailureKind::Admission(kind),
             dispatch: Dispatch::NotStarted,
@@ -95,6 +97,7 @@ impl ProtectedSender {
             .map_err(|_| failure())?;
         Ok(Self {
             gate,
+            cooldowns,
             http,
             endpoint: protected_endpoint().ok_or_else(failure)?,
             active: RwLock::new(true),
@@ -121,9 +124,10 @@ impl ProtectedSender {
     /// Stops new sends and drains these local request futures plus admission DB
     /// tasks. In-flight remote delivery/cost and other DB users remain unknown;
     /// this is not a quota refund, remote cancel or complete DB-restore protocol.
-    pub async fn retire(&self) {
+    pub async fn retire(&self) -> Result<(), String> {
         *self.active.write().await = false;
         self.gate.retire().await;
+        self.cooldowns.drain(Duration::from_secs(10)).await
     }
     pub async fn search(&self, query: &SearchQuery, timeout: Duration) -> Result<Report, Failed> {
         let timeout = timeout.min(Duration::from_secs(10));
@@ -173,11 +177,27 @@ impl ProtectedSender {
             if !*active {
                 return Err(FailureKind::Admission(Block::Retired));
             }
+            if self
+                .cooldowns
+                .is_paused(&super::cooldown::Target::stack_overflow())
+                .await
+                .map_err(|_| FailureKind::Admission(Block::InvalidState))?
+            {
+                return Err(FailureKind::Admission(Block::InvalidState));
+            }
             let reservation = self
                 .gate
                 .reserve(deadline)
                 .await
                 .map_err(FailureKind::Admission)?;
+            if self
+                .cooldowns
+                .is_paused(&super::cooldown::Target::stack_overflow())
+                .await
+                .map_err(|_| FailureKind::Admission(Block::InvalidState))?
+            {
+                return Err(FailureKind::Admission(Block::InvalidState));
+            }
             let attempt = self
                 .gate
                 .authorize(reservation)
@@ -195,13 +215,24 @@ impl ProtectedSender {
             dispatch = Dispatch::ResponseReceived;
             let status = response.status().as_u16();
             let received_ms = chrono::Utc::now().timestamp_millis();
+            let ambiguous_retry_after = matches!(status, 429 | 503)
+                && super::retry_after_fields::has_multiple(
+                    response
+                        .headers()
+                        .get_all(reqwest::header::RETRY_AFTER)
+                        .iter()
+                        .map(|v| v.to_str().ok()),
+                );
             let retry_after = if matches!(status, 429 | 503) {
-                response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| super::cooldown::retry_after(v, received_ms))
-                    .filter(|until| *until >= received_ms)
+                super::retry_after_fields::single_value(
+                    response
+                        .headers()
+                        .get_all(reqwest::header::RETRY_AFTER)
+                        .iter()
+                        .map(|v| v.to_str().ok()),
+                )
+                .and_then(|v| super::cooldown::retry_after(v, received_ms))
+                .filter(|until| *until >= received_ms)
             } else {
                 None
             };
@@ -229,12 +260,31 @@ impl ProtectedSender {
                 },
                 Err(kind) => (Controls::default(), Err(kind)),
             };
+            controls.malformed = super::retry_after_fields::mark_unresolved(
+                controls.malformed,
+                ambiguous_retry_after,
+            );
             if let Some(until) = retry_after {
                 controls.backoff_until_ms = Some(
                     controls
                         .backoff_until_ms
                         .map_or(until, |known| known.max(until)),
                 );
+            }
+            if matches!(status, 429 | 503) && controls.backoff_until_ms.is_none() {
+                self.gate
+                    .observe_unresolved(&attempt, &controls, observed_ms)
+                    .await
+                    .map_err(FailureKind::Admission)?;
+                let reason = if status == 429 {
+                    super::cooldown::PauseReason::Http429
+                } else {
+                    super::cooldown::PauseReason::Http503
+                };
+                self.cooldowns
+                    .pause(super::cooldown::Target::stack_overflow(), reason)
+                    .await
+                    .map_err(|_| FailureKind::Admission(Block::InvalidState))?;
             }
             // Preserve response facts even for unusable items/API/HTTP failures.
             // If timeout cancels this await, DB supervision still saves facts;
@@ -265,6 +315,7 @@ impl ProtectedSender {
     #[cfg(test)]
     fn fixture(db: Db, url: String) -> Self {
         Self {
+            cooldowns: super::cooldown::Cooldowns::new(db.clone()),
             gate: Admission::new(db),
             http: super::executor::free_client().unwrap().clone(),
             endpoint: reqwest::Url::parse(&url).unwrap(),
@@ -504,7 +555,7 @@ mod tests {
                 .kind,
             FailureKind::InvalidRequest
         );
-        sender.retire().await;
+        sender.retire().await.unwrap();
         assert_eq!(
             sender.search(&query(), duration()).await.unwrap_err(),
             Failed {
@@ -649,7 +700,7 @@ mod tests {
             .unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        sender.retire().await;
+        sender.retire().await.unwrap();
         assert!(sender.state().await.unwrap().needs_observation);
         assert_eq!(
             sender.search(&query(), duration()).await.unwrap_err().kind,
@@ -748,6 +799,7 @@ mod tests {
         assert!(task.await.unwrap().is_ok());
         tokio::time::timeout(Duration::from_secs(2), retire)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(
             sender.search(&query(), duration()).await.unwrap_err().kind,
@@ -824,7 +876,7 @@ mod tests {
             FailureKind::Admission(Block::Wait(_))
         ));
         assert_eq!(s.count.load(Ordering::SeqCst), 0);
-        sender.retire().await;
+        sender.retire().await.unwrap();
         assert_eq!(sender.recover_unsent().await.unwrap_err(), Block::Retired);
     }
 }

@@ -1,3 +1,4 @@
+import ManualSourcePauses from "../components/ManualSourcePauses";
 import { MdnReferenceCard, mdnReferenceStatus, parseMdnReference } from "../components/MdnReference";
 import { StackOverflowProtection, parseStackOverflowState, stackOverflowErrorText } from "../components/StackOverflowProtection";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1127,11 +1128,18 @@ function searchProxyValid(raw:string):boolean {
 
 // Source/deadline/partial-result design: docs/wiki/search.md.
 type SearchProbeJob = { id: string | null; ticket: number; ready: boolean; leaving: boolean; cancelPending: boolean; cancelAccepted: boolean };
+function knownPauseTarget(view: SearchSettingsView): boolean {
+  if (view.backend === "sear_xng") return typeof view.searxng_url === "string" && view.searxng_url.trim() !== "";
+  if (view.backend === "free_aggregate") return ["web", "npm_packages", "hacker_news", "stack_overflow"].includes(view.free_search_scope ?? "");
+  return ["bing_cn", "tavily", "brave", "duck_duck_go", "mdn_mcp"].includes(view.backend);
+}
+
 function SearchSection() {
   const [settings, setSettings] = useState<SearchSettingsView | null>(null);
   const [readLoading, setReadLoading] = useState(true);
   const [readError, setReadError] = useState<string | null>(null);
   const readFlight = useRef<number | null>(null);
+  const settingsTrusted = useRef(false);
   const readOrigin = useRef<HTMLElement | null>(null);
   const queryInput = useRef<HTMLInputElement | null>(null);
   const [keyInput, setKeyInput] = useState("");
@@ -1199,10 +1207,10 @@ function SearchSection() {
   const load = useCallback(async () => {
     if(!alive.current || saving.current || readFlight.current !== null)return;
     const ticket=++sequence.current;
-    readFlight.current=ticket;setReadLoading(true);
+    settingsTrusted.current=false;readFlight.current=ticket;setReadLoading(true);
     try {
       const value=await api.getSearchSettings();
-      if(alive.current&&ticket===sequence.current){setSettings(value);setReadError(null);setResourcesReceivedAt(new Date().toISOString());if(!cacheDirty.current)setCacheDraft(value.query_cache_ttl_secs===undefined?"":String(value.query_cache_ttl_secs));if(!intervalDirty.current)setIntervalDraft(value.source_min_interval_ms===undefined?"":String(value.source_min_interval_ms));if(!proxyDirty.current)setProxyDraft(typeof value.free_proxy_url==="string"?value.free_proxy_url:"");}
+      if(alive.current&&ticket===sequence.current){settingsTrusted.current=true;setSettings(value);setReadError(null);setResourcesReceivedAt(new Date().toISOString());if(!cacheDirty.current)setCacheDraft(value.query_cache_ttl_secs===undefined?"":String(value.query_cache_ttl_secs));if(!intervalDirty.current)setIntervalDraft(value.source_min_interval_ms===undefined?"":String(value.source_min_interval_ms));if(!proxyDirty.current)setProxyDraft(typeof value.free_proxy_url==="string"?value.free_proxy_url:"");}
     } catch (error) {
       if(alive.current&&ticket===sequence.current)setReadError(`读取搜索设置失败：${errorMessage(error)}`);
     } finally {
@@ -1233,7 +1241,7 @@ function SearchSection() {
     // A user mutation supersedes a healthy background read; its late result
     // cannot publish over the newer commit or clear another read owner.
     readFlight.current=null;readOrigin.current=null;setReadLoading(false);
-    saving.current=true;const ticket=++sequence.current;
+    saving.current=true;settingsTrusted.current=false;const ticket=++sequence.current;
     returnFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;
     setBusy(true);
     setMessage(null);
@@ -1258,6 +1266,9 @@ function SearchSection() {
         clear_api_key: clearKey,
       });
       if(!alive.current||ticket!==sequence.current)return;
+      // The narrow command returns get_search_settings, including its current scope.
+      // Do not add a whole-config read/write before the existing notification.
+      settingsTrusted.current=true;
       setSettings(saved);
       setResourcesReceivedAt(new Date().toISOString());
       if(next.query_cache_ttl_secs!==undefined){cacheDirty.current=false;setCacheDraft(String(saved.query_cache_ttl_secs));}
@@ -1363,6 +1374,9 @@ function SearchSection() {
     );
   }
 
+  const pauseScope=typeof settings.pause_scope==="string"&&/^[0-9a-f]{32}$/.test(settings.pause_scope)?settings.pause_scope:null;
+  const pauseEpoch=sequence.current;
+  const pauseTargetKnown=knownPauseTarget(settings);
   const resourceFields=Number.isSafeInteger(settings.query_cache_ttl_secs)&&settings.query_cache_ttl_secs!==undefined&&settings.query_cache_ttl_secs>=0&&settings.query_cache_ttl_secs<=3600&&typeof settings.coalesce_queries==="boolean";
   const ttl=Number(cacheDraft),validTtl=cacheDraft.trim()!==""&&Number.isSafeInteger(ttl)&&ttl>=0&&ttl<=3600;
   const interval=Number(intervalDraft),validInterval=intervalDraft.trim()!==""&&Number.isSafeInteger(interval)&&interval>=0&&interval<=3600000;
@@ -1557,6 +1571,8 @@ function SearchSection() {
           Key 返回 401/403 时<strong>不会</strong>自动回落到免 Key 后端——那会用错误的凭据反复打别人的服务。
           搜索失败也不会阻断请求，响应头 <code>X-Route-Search: failed</code> 会如实说明。
         </p>
+        {!pauseTargetKnown&&<p role="note">暂停目标信息未完整确认，请重新读取搜索设置。</p>}
+        <ManualSourcePauses pauseScope={pauseScope} disabled={locked||readLoading||busy||!settingsTrusted.current||!pauseTargetKnown||shownBackend!==settings.backend} onRereadSettings={reread} canInteract={()=>alive.current&&settingsTrusted.current&&!saving.current&&readFlight.current===null&&sequence.current===pauseEpoch} epoch={pauseEpoch} isEpochCurrent={()=>sequence.current===pauseEpoch}/>
         {message && <div role={message.kind === "err" ? "alert" : "status"} className={`msg ${message.kind}`}>{message.text}</div>}
       </div>
 

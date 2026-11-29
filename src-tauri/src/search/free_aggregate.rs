@@ -327,20 +327,27 @@ async fn fetch(
             .send()
             .await
             .map_err(|_| SearchError::Transport("free search request failed".into()))?;
-        if matches!(response.status().as_u16(), 429 | 503) {
-            let observed = chrono::Utc::now().timestamp_millis();
-            if let Some(until) = response
+        let observed = chrono::Utc::now().timestamp_millis();
+        let retry_after = super::retry_after_fields::single_value(
+            response
                 .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|h| h.to_str().ok())
-                .and_then(|h| super::cooldown::retry_after(h, observed))
-            {
-                if let (Some(store), Some(target)) = (cooldowns, target) {
-                    store
-                        .remember(target, until, observed)
-                        .await
-                        .map_err(|_| malformed("free source protection state was not saved"))?;
-                }
+                .get_all(reqwest::header::RETRY_AFTER)
+                .iter()
+                .map(|h| h.to_str().ok()),
+        )
+        .and_then(|h| super::cooldown::retry_after(h, observed));
+        if matches!(response.status().as_u16(), 429 | 503) {
+            if let (Some(store), Some(target)) = (cooldowns, target.as_ref()) {
+                store
+                    .observe_response(
+                        target,
+                        response.status().as_u16(),
+                        retry_after,
+                        false,
+                        observed,
+                    )
+                    .await
+                    .map_err(|_| malformed("free source pause persistence unconfirmed"))?;
             }
         }
         // Never retry an authentication rejection, and never follow it by
@@ -383,6 +390,12 @@ async fn fetch(
         // existing result-link anchors can supply hits. Reject known challenge
         // controls, not ordinary results discussing CAPTCHA or those controls.
         if ddg_challenge(body) {
+            if let (Some(store), Some(target)) = (cooldowns, target.as_ref()) {
+                store
+                    .observe_response(target, 200, retry_after, true, observed)
+                    .await
+                    .map_err(|_| malformed("free source pause persistence unconfirmed"))?;
+            }
             return Err(malformed("free search challenge page"));
         }
         let mut seen = HashSet::new();
@@ -403,7 +416,7 @@ async fn fetch(
 
 /// A bounded signature check, not a general HTML parser. Attribute names and
 /// control tokens matter; quoted/escaped examples and raw-text elements do not.
-fn ddg_challenge(body: &str) -> bool {
+pub(super) fn ddg_challenge(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     let mut remaining = lower.as_str();
     while let Some((_, tail)) = remaining.split_once('<') {

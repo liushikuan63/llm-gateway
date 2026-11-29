@@ -568,6 +568,8 @@ pub fn run() {
             commands::register_local_model,
             commands::pull_local_model,
             commands::get_search_settings,
+            commands::get_search_source_pauses,
+            commands::resume_search_source_pause,
             commands::recover_stack_overflow_unsent,
             commands::update_search_settings,
             commands::test_search_backend,

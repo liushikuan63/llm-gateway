@@ -730,6 +730,7 @@ export interface StackOverflowStateView {
 }
 
 export interface SearchSettingsView {
+  pause_scope?: string;
   manual_search_cancel_supported?: boolean;
   enabled: boolean;
   backend: SearchBackendKind;
@@ -2118,8 +2119,8 @@ export const api = {
     invoke<RequestFeedback>("set_request_feedback", { input }),
   getConversationFeedback: (filter: AuditFilter, page?: {limit?:number;offset:number}) =>
     invoke<ConversationSummary>("get_conversation_feedback", {filter,page:page??null}),
-  getSearchSourcePauses: () => invoke<ManualSourcePause[]>("get_search_source_pauses"),
-  resumeSearchSourcePause: (source:string,revision:string) => invoke<ManualSourcePause>("resume_search_source_pause",{source,revision}),
+  getSearchSourcePauses: (pauseScope: string) => invoke<ManualSourcePause[]>("get_search_source_pauses", { pauseScope }),
+  resumeSearchSourcePause: (pauseScope: string, source: string, revision: string) => invoke<ManualSourcePause>("resume_search_source_pause", { pauseScope, source, revision }),
   getConversationVerdict: (task: ConversationTaskRef) => invoke<ConversationVerdictView>("get_conversation_verdict", {task}),
   setConversationVerdict: (input: ConversationVerdictInput) => invoke<ConversationVerdictView>("set_conversation_verdict", {input}),
   getConversationRequests: (task: ConversationTaskRef, filter: AuditFilter, afterId:number|null, limit=100) =>

@@ -1,8 +1,10 @@
 //! Nonsecret source admission reservations and acknowledged Retry-After state.
 //! Existing meta rows only; no query, credential or supplier entitlement data.
 use crate::db::Db;
+mod pause;
 use chrono::{Datelike, TimeZone, Utc};
 use parking_lot::Mutex;
+pub use pause::{PauseReason, PauseView};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,10 +37,37 @@ impl Source {
 }
 #[derive(Clone)]
 pub struct Target {
-    source: &'static str,
+    pub(super) source: &'static str,
     key: String,
 }
 impl Target {
+    pub(super) fn single(source: &'static str, base: &str, path: &str) -> Result<Self, Failure> {
+        let mut url = reqwest::Url::parse(base.trim()).map_err(|_| Failure)?;
+        if !matches!(source, "tavily" | "brave" | "sear_xng")
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(Failure);
+        }
+        let joined = format!("{}{}", url.path().trim_end_matches('/'), path);
+        url.set_path(&joined);
+        let digest = Sha256::digest(format!("{source}\0{url}"));
+        Ok(Self {
+            source,
+            key: format!("search.source_cooldown.v1.{source}.{digest:x}"),
+        })
+    }
+    pub fn stack_overflow() -> Self {
+        let digest = Sha256::digest(b"https://api.stackexchange.com/2.3/search/advanced");
+        Self {
+            source: "stack_overflow",
+            key: format!("search.source_cooldown.v1.stack_overflow.{digest:x}"),
+        }
+    }
     pub(super) fn result_page(url: &reqwest::Url) -> Result<Self, Failure> {
         let mut normalized = url.clone();
         if let Some(domain) = url.domain().map(|d| d.trim_end_matches('.').to_owned()) {
@@ -189,6 +218,8 @@ pub fn retry_after(value: &str, now: i64) -> Option<i64> {
 pub struct Cooldowns {
     db: Db,
     memory: Mutex<HashMap<String, i64>>,
+    pauses: Mutex<HashMap<String, String>>,
+    pause_failures: Mutex<std::collections::HashSet<String>>,
     pending: AtomicUsize,
     failed: AtomicBool,
     changed: Notify,
@@ -208,11 +239,33 @@ impl Drop for Completion {
         self.owner.changed.notify_waiters();
     }
 }
+/// Validate one bounded slot row. Bounds corrupt metadata before parsing.
+fn parse_record(raw: String) -> Result<(String, Record), Failure> {
+    if raw.len() > 1024 {
+        return Err(Failure);
+    }
+    let r: Record = serde_json::from_str(&raw).map_err(|_| Failure)?;
+    if r.schema_version != 1
+        || r.observed_ms < 0
+        || r.not_before_ms < r.observed_ms
+        || chrono::DateTime::from_timestamp_millis(r.not_before_ms).is_none()
+    {
+        return Err(Failure);
+    }
+    Ok((raw, r))
+}
+/// A durable pause row blocks admission only while `paused` is true; a resumed
+/// revision on disk is not a hold. Corrupt rows fail closed.
+fn parse_pause(raw: &str) -> Result<bool, Failure> {
+    pause::parse_paused(raw)
+}
 impl Cooldowns {
     pub fn new(db: Db) -> Arc<Self> {
         Arc::new(Self {
             db,
             memory: Mutex::new(HashMap::new()),
+            pauses: Mutex::new(HashMap::new()),
+            pause_failures: Mutex::new(std::collections::HashSet::new()),
             pending: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             changed: Notify::new(),
@@ -220,28 +273,42 @@ impl Cooldowns {
         })
     }
     async fn read_raw(&self, target: &Target) -> Result<Option<(String, Record)>, Failure> {
+        Ok(self.read_raw_with_paused(target).await?.0)
+    }
+    /// One pool turn answers both the slot row and the durable pause row.
+    ///
+    /// Admission needs both before it may commit: a slot row decides whether a
+    /// new interval is allowed, and a pause row that only exists on disk (a
+    /// source held by an earlier process) must refuse *before* the commit so a
+    /// rejected attempt never pushes the source's wait further out. Reading
+    /// them in two turns costs one extra prerequisite wait, which slides the
+    /// commit anchor forward and lets an already expired acknowledgement pass.
+    /// They therefore share this single query.
+    async fn read_raw_with_paused(
+        &self,
+        target: &Target,
+    ) -> Result<(Option<(String, Record)>, bool), Failure> {
         // Bound corrupt metadata before deserialization; no full meta-table scan.
-        let raw: Option<String> =
-            sqlx::query_scalar("SELECT substr(value,1,1025) FROM meta WHERE key=?")
+        // The pause key is derived exactly as `pause::key` does, without
+        // widening that module's surface.
+        let paused_key = format!("{}.pause.v1", target.key);
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key,substr(value,1,1025) FROM meta WHERE key IN (?,?)")
                 .bind(&target.key)
-                .fetch_optional(self.db.pool())
+                .bind(&paused_key)
+                .fetch_all(self.db.pool())
                 .await
                 .map_err(|_| Failure)?;
-        raw.map(|raw| {
-            if raw.len() > 1024 {
-                return Err(Failure);
+        let mut slot = None;
+        let mut paused = false;
+        for (key, raw) in rows {
+            if key == target.key {
+                slot = Some(parse_record(raw)?);
+            } else if key == paused_key {
+                paused = parse_pause(&raw)?;
             }
-            let r: Record = serde_json::from_str(&raw).map_err(|_| Failure)?;
-            if r.schema_version != 1
-                || r.observed_ms < 0
-                || r.not_before_ms < r.observed_ms
-                || chrono::DateTime::from_timestamp_millis(r.not_before_ms).is_none()
-            {
-                return Err(Failure);
-            }
-            Ok((raw, r))
-        })
-        .transpose()
+        }
+        Ok((slot, paused))
     }
     async fn read(&self, target: &Target) -> Result<Option<Record>, Failure> {
         self.read_raw(target).await.map(|v| v.map(|(_, r)| r))
@@ -302,6 +369,13 @@ impl Cooldowns {
         if now < 0 || self.failed.load(Ordering::Acquire) {
             return Err(Failure);
         }
+        if self
+            .pauses
+            .lock()
+            .contains_key(&format!("{}.pause.v1", target.key))
+        {
+            return Ok(true);
+        }
         Ok(self
             .memory
             .lock()
@@ -343,15 +417,25 @@ impl Cooldowns {
             return Err(Failure);
         }
         for _ in 0..16 {
+            // The slot row and the durable pause row share one pool turn. Two
+            // turns would add a prerequisite wait that slides the commit anchor
+            // forward, letting an already expired acknowledgement pass; one
+            // turn keeps both "a persisted pause refuses before committing" and
+            // "a refused admission never writes a slot" true at once. The
+            // in-memory overlay is still consulted first so a pending hold is
+            // answered without touching the DB at all.
             let now = Utc::now().timestamp_millis();
             if self.memory_blocks(target, now)? {
                 return Ok(false);
             }
-            let old = self.read_raw(target).await?;
+            let (old, persisted_pause) = self.read_raw_with_paused(target).await?;
             // A DB-pool/read wait is a prerequisite, not elapsed time charged
             // to a new slot. Restrictions may also have arrived during it.
             let now = Utc::now().timestamp_millis();
             if self.memory_blocks(target, now)? {
+                return Ok(false);
+            }
+            if persisted_pause {
                 return Ok(false);
             }
             if old.as_ref().is_some_and(|(_, r)| r.not_before_ms > now) {
@@ -365,6 +449,9 @@ impl Cooldowns {
                 }
             }
             if interval_ms == 0 {
+                if self.is_paused(target).await? {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             let until = now.checked_add(i64::from(interval_ms)).ok_or(Failure)?;
@@ -381,6 +468,9 @@ impl Cooldowns {
                 // Commit acknowledgement may itself have waited. Do not
                 // dispatch from an expired slot or hide a newly known rule
                 // beneath this attempt's own (possibly longer) reservation.
+                if self.is_paused(target).await? {
+                    return Ok(false);
+                }
                 let confirmed_at = Utc::now().timestamp_millis();
                 if self.memory_blocks(target, confirmed_at)? {
                     return Ok(false);
@@ -395,11 +485,20 @@ impl Cooldowns {
         Err(Failure)
     }
     pub async fn allowed(&self, target: &Target) -> Result<bool, Failure> {
+        // A locally recorded, still-pending restriction must answer without
+        // waiting for an occupied DB: the caller is about to dispatch, so an
+        // unreachable store must not be turned into an implicit "no wait".
         let now = Utc::now().timestamp_millis();
         if self.memory_blocks(target, now)? {
             return Ok(false);
         }
+        if self.is_paused(target).await? {
+            return Ok(false);
+        }
         let record = self.read(target).await?;
+        if self.is_paused(target).await? {
+            return Ok(false);
+        }
         let now = Utc::now().timestamp_millis();
         Ok(!self.memory_blocks(target, now)? && record.map_or(true, |r| r.not_before_ms <= now))
     }
@@ -474,6 +573,9 @@ impl Cooldowns {
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 if self.pending.load(Ordering::Acquire) == 0 {
+                    if !self.pause_failures.lock().is_empty() {
+                        return Err("search_source_pause_write_unconfirmed".into());
+                    }
                     return if self.failed.load(Ordering::Acquire) {
                         Err("检索源限制写入失败，不能确认保护状态已保存".into())
                     } else {
@@ -951,5 +1053,50 @@ mod tests {
             now + 60000
         );
         store.drain(Duration::from_secs(3)).await.unwrap();
+    }
+    /// A pause that only exists in the database must still block admission.
+    ///
+    /// `reserve_reason` answers the pre-commit source-hold check from the
+    /// in-memory overlay (`memory_blocks`) so that one owner spends exactly one
+    /// pool turn before its commit acknowledgement. That is only safe because
+    /// the durable hold is re-read after the acknowledgement and before any
+    /// dispatch is granted -- so a fresh process, whose `pauses` map is empty,
+    /// must still refuse. This test pins that: without it, an implementation
+    /// that trusted the in-memory map alone would pass every other cooldown
+    /// test and silently admit a paused source after a restart.
+    #[tokio::test]
+    async fn a_pause_persisted_before_restart_blocks_the_next_admission() {
+        let db = Db::connect_in_memory().await.unwrap();
+        let t = target();
+        // Pause through one owner, then drop it. `Cooldowns::new` starts with an
+        // empty `pauses` map, so the second owner sees only what is on disk.
+        Cooldowns::new(db.clone())
+            .pause(t.clone(), PauseReason::Http429)
+            .await
+            .unwrap();
+        let restarted = Cooldowns::new(db.clone());
+        assert!(
+            restarted.is_paused(&t).await.unwrap(),
+            "the durable pause must survive a new owner"
+        );
+        let admitted = restarted.reserve(&t, 0).await;
+        assert!(
+            !matches!(admitted, Ok(true)),
+            "a source paused on disk must not be admitted: {admitted:?}"
+        );
+        let reserved = restarted.reserve(&t, 60_000).await;
+        assert!(
+            !matches!(reserved, Ok(true)),
+            "a source paused on disk must not take a slot: {reserved:?}"
+        );
+        // Control: the refusal must not have written a cooldown row for a
+        // still-paused source, otherwise the block would quietly extend the
+        // source's wait beyond what the operator asked for.
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meta WHERE key=?")
+            .bind(&t.key)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "a refused admission must not persist a slot");
     }
 }

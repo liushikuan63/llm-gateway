@@ -137,6 +137,20 @@ impl Record {
 }
 
 impl Admission {
+    /// Retain reliable backoff/zero facts before another local persistence step.
+    /// The attempt stays unresolved; this is never permission for another send.
+    pub(super) async fn observe_unresolved(
+        &self,
+        attempt: &Attempt,
+        controls: &Controls,
+        observed_ms: i64,
+    ) -> Result<(), Block> {
+        let mut observed = controls.clone();
+        observed.malformed = true;
+        self.finish(Attempt(attempt.0.clone()), &observed, observed_ms)
+            .await
+            .map(|_| ())
+    }
     pub fn new(db: Db) -> Self {
         Self {
             owner: Arc::new(tokio::sync::RwLock::new(true)),
@@ -1806,5 +1820,65 @@ mod tests {
             short.reserve(deadline()).await.unwrap_err(),
             Block::Wait(3_601_000)
         );
+    }
+
+    #[tokio::test]
+    async fn unresolved_zero_and_backoff_survive_pause_failure_and_explicit_resume() {
+        use crate::search::cooldown::{Cooldowns, PauseReason, Target};
+        let db = Db::connect_in_memory().await.unwrap();
+        let now = Arc::new(AtomicI64::new(1_000));
+        let gate = with_clock(db.clone(), now);
+        let attempt = gate
+            .authorize(gate.reserve(deadline()).await.unwrap())
+            .await
+            .unwrap();
+        gate.observe_unresolved(&attempt, &response(1_000, Some(0), Some(120)), 1_000)
+            .await
+            .unwrap();
+        let before = raw(&db).await;
+        let state = gate.view().await.unwrap();
+        assert!(state.needs_observation && state.exhausted);
+        assert_eq!(state.shared_remaining, Some(0));
+        assert_eq!(state.server_not_before_ms, Some(121_000));
+        sqlx::query("CREATE TRIGGER owned_pause_refusal BEFORE INSERT ON meta WHEN NEW.key LIKE '%.pause.v1' BEGIN SELECT RAISE(FAIL, 'owned pause unavailable'); END")
+            .execute(db.pool()).await.unwrap();
+        let failed = Cooldowns::new(db.clone());
+        assert!(failed
+            .pause(Target::stack_overflow(), PauseReason::Http503)
+            .await
+            .is_err());
+        assert!(failed.is_paused(&Target::stack_overflow()).await.unwrap());
+        assert_eq!(
+            failed.pause_view(&Target::stack_overflow()).await.state,
+            "unavailable"
+        );
+        assert!(failed.drain(Duration::from_secs(2)).await.is_err());
+        assert_eq!(
+            raw(&db).await,
+            before,
+            "quota/unknown facts precede failed pause persistence"
+        );
+        sqlx::query("DROP TRIGGER owned_pause_refusal")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let reopened = Cooldowns::new(db.clone());
+        reopened
+            .pause(Target::stack_overflow(), PauseReason::Http429)
+            .await
+            .unwrap();
+        let revision = reopened
+            .pause_view(&Target::stack_overflow())
+            .await
+            .revision
+            .unwrap();
+        reopened
+            .resume_pause(&Target::stack_overflow(), &revision)
+            .await
+            .unwrap();
+        assert_eq!(raw(&db).await, before, "resume edits only the pause row");
+        assert!(gate.reserve(deadline()).await.is_err());
+        reopened.drain(Duration::from_secs(2)).await.unwrap();
+        db.pool().close().await;
     }
 }
