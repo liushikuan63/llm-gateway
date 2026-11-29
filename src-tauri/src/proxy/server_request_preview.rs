@@ -217,11 +217,27 @@ impl GatewayState {
             for c in candidates.drain(..) {
                 reasons.insert(key(&c), "free_wire_shape_unverified");
             }
-        } else if let Err(e) = self.cost_gate.filter(&mut candidates, policy).await {
-            if matches!(e, GatewayError::FreePolicyRejected { .. }) {
-                gate_issue = Some("free_policy_rejected");
-            } else {
-                return Err(e);
+        } else {
+            // Match dispatch: filter exact declaration aliases before FreeOnly
+            // folds candidates sharing the same physical target.
+            let excluded = crate::capability_declarations::requirements::filter(
+                self.db.pool(),
+                &req,
+                &mut candidates,
+            )
+            .await?;
+            let output_blocked = candidates.is_empty() && !excluded.is_empty();
+            for row in excluded {
+                reasons.insert((row.provider_id, row.alias), row.reason);
+            }
+            if !output_blocked {
+                if let Err(e) = self.cost_gate.filter(&mut candidates, policy).await {
+                    if matches!(e, GatewayError::FreePolicyRejected { .. }) {
+                        gate_issue = Some("free_policy_rejected");
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
         }
         for c in &all {

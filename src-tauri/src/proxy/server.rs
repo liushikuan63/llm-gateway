@@ -2176,6 +2176,11 @@ async fn anthropic_messages(
     {
         return response;
     }
+    if let Err(error) =
+        crate::capability_declarations::requirements::reject_untranslated(&body, Dialect::Anthropic)
+    {
+        return error_response(&error);
+    }
     let caller = super::control_modes::CallerControls::capture(&body, Dialect::Anthropic);
     let request = match serde_json::from_value::<crate::protocol::anthropic::AnthropicRequest>(body)
     {
@@ -2255,6 +2260,11 @@ async fn gemini_generate(
     // 动作是权威，query 只是提示。
     let _ = query;
 
+    if let Err(error) =
+        crate::capability_declarations::requirements::reject_untranslated(&body, Dialect::Gemini)
+    {
+        return error_response(&error);
+    }
     let caller = super::control_modes::CallerControls::capture(&body, Dialect::Gemini);
     let account_ingress = crate::protocol::gemini_inbound::account_ingress_shape(&body);
     let inbound: crate::protocol::gemini_inbound::GeminiInboundRequest =
@@ -2412,14 +2422,10 @@ async fn responses(
         thinking: None,
         // Native Responses controls must survive compaction, clones and request
         // identity. Keep their public field instead of inventing thinking budgets.
-        extra: body
-            .get("reasoning")
-            .map(|reasoning| {
-                [("reasoning".into(), reasoning.clone())]
-                    .into_iter()
-                    .collect()
-            })
-            .unwrap_or_default(),
+        extra: match crate::capability_declarations::requirements::responses_extra(&body) {
+            Ok(extra) => extra,
+            Err(error) => return error_response(&error),
+        },
     };
 
     request_context.normalized_ingress = Some(super::control_modes::ControlSet::from_request(&req));
@@ -2984,6 +2990,15 @@ async fn dispatch_remote_compaction(
     let required = required_capabilities(&req);
     let media = crate::media::Media::of(&req);
     let mut candidates = candidates;
+    if let Err(error) = crate::capability_declarations::requirements::enforce(
+        state.db.pool(),
+        &req,
+        &mut candidates,
+    )
+    .await
+    {
+        return error_response(&error);
+    }
     if let Err(error) = state
         .cost_gate
         .filter(&mut candidates, wire_options.cost_policy)
@@ -3719,6 +3734,11 @@ async fn ollama_chat(
     .await
     {
         return response;
+    }
+    if let Err(error) =
+        crate::capability_declarations::requirements::reject_untranslated(&body, Dialect::Ollama)
+    {
+        return error_response(&error);
     }
     let caller = super::control_modes::CallerControls::capture(&body, Dialect::Ollama);
     let account_ingress = crate::protocol::ollama::account_ingress_shape(&body);
@@ -5201,6 +5221,33 @@ async fn dispatch_context_inner(
         }
     }
 
+    // Required outputs must be satisfiable before session/audit ownership or
+    // any auxiliary operation. Recheck the actual candidate snapshot below.
+    match crate::capability_declarations::requirements::Requirements::from_request(&req) {
+        Ok(required) if required.needs_early_check(&state.legacy_providers()) => {
+            let mut candidates = match state.router.resolve_typed_with(
+                &req.model,
+                &state.legacy_providers(),
+                ModelType::Chat,
+                smart_mode_enabled(&cfg),
+            ) {
+                Ok(candidates) => candidates,
+                Err(error) => return error_response(&error),
+            };
+            if let Err(error) = crate::capability_declarations::requirements::enforce(
+                state.db.pool(),
+                &req,
+                &mut candidates,
+            )
+            .await
+            {
+                return error_response(&error);
+            }
+        }
+        Err(error) => return error_response(&error),
+        _ => {}
+    }
+
     // 1) 会话定位
     let header_sid = headers
         .get("x-session-id")
@@ -5367,6 +5414,15 @@ async fn dispatch_context_inner(
                 ))
             }
         };
+        if let Err(error) = crate::capability_declarations::requirements::enforce(
+            state.db.pool(),
+            &req,
+            &mut candidates,
+        )
+        .await
+        {
+            return error_response(&error);
+        }
         if let Err(error) = state.cost_gate.filter(&mut candidates, policy).await {
             return error_response(&error);
         }

@@ -1,5 +1,7 @@
 //! Explicit local configuration, not measurements or entitlement evidence.
 //! See docs/wiki/model-declarations.md for projection and catalog ownership.
+pub mod requirements;
+
 use crate::domain::{Dialect, ModelRef, ModelType, Provider};
 use crate::error::{GatewayError, Result};
 use serde::{de, Deserialize, Deserializer, Serialize};

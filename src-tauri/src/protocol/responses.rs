@@ -101,6 +101,9 @@ pub(crate) fn to_responses_body_with_instruction(
     }
 
     let mut body = json!({ "model": model, "input": input });
+    if let Some(format) = req.extra.get("response_format") {
+        body["text"] = json!({ "format": crate::capability_declarations::requirements::responses_format(format) });
+    }
 
     if let Some(reasoning) = crate::protocol::reasoning::responses_value(req) {
         body["reasoning"] = reasoning;
@@ -370,6 +373,42 @@ mod tests {
             thinking: None,
             extra: serde_json::Map::new(),
         }
+    }
+
+    #[test]
+    fn required_format_round_trip_preserves_reasoning_and_zero_controls() {
+        for format in [
+            json!({"type":"json_object"}),
+            json!({"type":"json_schema","name":"owned_schema","strict":true,
+                "schema":{"type":"object","properties":{"answer":{"type":"string"}},
+                    "required":["answer"],"additionalProperties":false}}),
+        ] {
+            let reasoning = json!({"effort":"low"});
+            let mut request = req(vec![m(Role::System, "  "), m(Role::User, "owned")], Some(0));
+            request.temperature = Some(0.0);
+            request.extra = crate::capability_declarations::requirements::responses_extra(
+                &json!({"text":{"format":format},"reasoning":reasoning}),
+            )
+            .unwrap();
+            let body = to_responses_body_with_instruction(&request, "physical", true);
+            assert_eq!(body["text"]["format"], format);
+            assert_eq!(body["reasoning"], reasoning);
+            assert_eq!(body["max_output_tokens"], 0);
+            assert_eq!(body["temperature"], 0.0);
+            assert_eq!(body["instructions"], "  ");
+            assert_eq!(
+                body["input"],
+                json!([{"role":"user","content":[{"type":"input_text","text":"owned"}]}])
+            );
+            assert!(body.get("response_format").is_none());
+            assert!(body.get("max_tokens").is_none());
+        }
+        assert!(
+            crate::capability_declarations::requirements::responses_extra(
+                &json!({"text":{"format":{"type":"json_schema"}}}),
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 本地能力声明：三态与配置修订
 
-本地配置声明包括原六项（工具、思考／推理、图像输入、音频输入、视频输入、流式）和三项扩展（并行工具、结构化输出、音频输出）。它们不是实测、权益、免费资格或质量评分；扩展不新增旧布尔值、评分权重、路由准入或 stream 策略。
+本地配置声明包括原六项（工具、思考／推理、图像输入、音频输入、视频输入、流式）和三项扩展（并行工具、结构化输出、音频输出）。它们不是实测、权益、免费资格或质量评分；声明存储不新增旧布尔值、评分权重或 stream 策略。请求明确要求结构化输出时，另按下方严格准入合同检查当前声明与编码器承载能力。
 
 ## 保存与来源
 
@@ -31,6 +31,22 @@
 
 本轮源码、统一清单与独立证据（本机未发布证据路径：`../../../artifacts/Project-Enhancement-20261013/execution-schedule-20261018/multi-account-local-v1/native-rotation6-v1/priority-six-regions-v1/s6-s8-history-readback-source-v1.json`）。
 
+
+## 明确输出要求的严格准入
+
+[输出要求模块](../../src-tauri/src/capability_declarations/requirements.rs)只把有效且绑定当前 provider／alias／物理目标／协议的 `structured_output=supported` 作为明确 JSON 输出要求的准入条件。unknown、unsupported、缺字段、旧版未声明、损坏或只读声明均不能满足；同一物理模型另一个别名的声明不能借用。`supported_fields` 是编辑广告，不是供应商能力证明。
+
+Chat 的 `response_format`（`json_object`／`json_schema`）与 Responses 的 `text.format` 经公共入口归一化后使用同一要求；[Responses 编码](../../src-tauri/src/protocol/responses.rs)保留模式、schema、name／strict 与既有 reasoning。这里不检查任意 JSON Schema 的完整合法性，也不保证供应商按 schema 生成内容。无格式要求、`type=text`、零温度或零 token 上限不新增声明门槛；`parallel_tool_calls=true` 仍只是允许并行，不产生新的强制并行字段。
+
+[实际入口](../../src-tauri/src/proxy/server.rs)在既有 NativeExact、模型白名单和账号入口检查之后、会话与预处理审计 owner 以及 Jev／搜索等辅助操作之前检查输出要求；无合格候选返回 HTTP 400／`model_capability_unavailable`。正式候选解析与远程压缩还会按当时的声明快照重新筛选，再执行费用策略与物理目标去重。排名、缓存和回退只使用这一合格集合；这是每次准入的快照，不把整个异步请求与并发配置保存锁在同一事务中。
+
+[离线 preview](../../src-tauri/src/proxy/server_request_preview.rs)也在 FreeOnly 去重之前筛选，保留每个 provider／alias 的排除原因。未确认声明显示 `required_capability_unconfirmed`，过期绑定显示 `declaration_binding_stale`；传输不支持或覆盖冲突分别保留 `output_transport_unsupported`／`required_output_override_conflict`。已有窗口预算、账号运行时、本地 key 和预算检查保持各自范围。preview 接受显式 common-Chat 投影，不能把它称为原生 Responses parser。
+
+声明和编码器承载分别判断。当前结构化输出仅通过 OpenAI／Responses 普通 HTTP 路径承载，冲突的模型格式覆盖在发送前拒绝。Anthropic／Gemini／Ollama 尚未翻译的原生格式在归一化丢失字段之前拒绝；Chat 音频输出及模型覆盖加入的音频模态因统一响应缺少对应载荷而拒绝，即使本地音频输出声明为 supported 也不放行。独立 Speech 端点不在此范围，NativeExact 保留独立严格字段判断。
+
+[HTTP／preview 回归](../../src-tauri/tests/required_outputs_http.rs)包含四个入口、七个自有回环／WAL 夹具和二十组控制：buffered／stream 声明变化、FreeOnly 同物理目标的别名选择、真实 Jev 正控与无合格候选拒绝，以及两种上游协议的 Responses 格式和撤回后的普通请求。别名通过不同温度的实际出站请求区分。preview 写入 guards 仅覆盖 sessions、session_messages、requests、usage_daily 四表，同时比较受检健康状态与回环 POST 计数；每轮先排空前一 HTTP 的审计。模块内另有格式、传输拒绝和 reasoning／零值保留的纯单元回归。
+
+这些是当前源码的本地准入与编码回归入口，不构成真实供应商履约、真实账号、原生 Tauri、安装包或主分支集成验收。S6／N2 的外部证据缺口继续开放；普通请求的 R161 journal、R160 OTLP／trace／审计排空、既有 Responses instructions／上下文、cascade、计费与 NativeExact 合同不由本切片重新定义。
 
 <!-- local-evidence-publication-boundary -->
 > “本机未发布证据路径”保留原验收资料的定位，但不是源码仓库内链或公开下载；完整收据仍在原工作区，不能因此推断对应验收通过。仓库源码路径、行号、内链及疑似凭据检查均不豁免。
