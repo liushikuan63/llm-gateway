@@ -520,6 +520,8 @@ pub fn run() {
             commands::get_feedback_coverage,
             commands::get_conversation_feedback,
             commands::get_conversation_requests,
+            commands::get_conversation_verdict,
+            commands::set_conversation_verdict,
             commands::set_request_feedback,
             commands::export_requests,
             commands::export_requests_v2,

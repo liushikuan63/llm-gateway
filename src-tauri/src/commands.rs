@@ -3900,6 +3900,32 @@ pub async fn get_conversation_requests(
 }
 
 #[tauri::command]
+pub async fn get_conversation_verdict(
+    state: State<'_, AppState>,
+    task: repo::conversation_feedback::TaskRef,
+) -> Result<repo::conversation_feedback::VerdictView, repo::conversation_feedback::TaskError> {
+    repo::conversation_feedback::get_verdict(state.db.pool(), &task).await
+}
+
+#[tauri::command]
+pub async fn set_conversation_verdict(
+    state: State<'_, AppState>,
+    input: serde_json::Value,
+) -> Result<repo::conversation_feedback::VerdictView, repo::conversation_feedback::TaskError> {
+    // A required nullable field differs from a missing field: explicit null is
+    // the user's clear action, while omission must never append a revision.
+    if !input
+        .as_object()
+        .is_some_and(|fields| fields.contains_key("outcome"))
+    {
+        return Err(repo::conversation_feedback::TaskError::TaskInvalidInput);
+    }
+    let input = serde_json::from_value(input)
+        .map_err(|_| repo::conversation_feedback::TaskError::TaskInvalidInput)?;
+    repo::conversation_feedback::set_verdict(state.db.pool(), input).await
+}
+
+#[tauri::command]
 pub async fn set_request_feedback(
     state: State<'_, AppState>,
     input: repo::request_feedback::FeedbackInput,

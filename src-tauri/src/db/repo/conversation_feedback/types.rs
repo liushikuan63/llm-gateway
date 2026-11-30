@@ -8,6 +8,8 @@ pub enum TaskError {
     TaskUnavailable,
     #[error("task_invalid_input")]
     TaskInvalidInput,
+    #[error("task_conflict")]
+    TaskConflict,
     #[error("task_cursor_invalid")]
     TaskCursorInvalid,
     #[error("task_storage_failed")]

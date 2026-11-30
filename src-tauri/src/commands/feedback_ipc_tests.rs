@@ -277,6 +277,8 @@ impl OwnedIpc {
                 get_feedback_coverage,
                 get_conversation_feedback,
                 get_conversation_requests,
+                get_conversation_verdict,
+                set_conversation_verdict,
                 query_requests,
                 query_requests_v2,
                 usage_stats_v2,
@@ -342,6 +344,172 @@ impl Drop for OwnedIpc {
     fn drop(&mut self) {
         tauri::async_runtime::block_on(self.db.pool().close());
         eprintln!("OWNED_FEEDBACK_IPC_ROOT={}", self.root.display());
+    }
+}
+
+#[test]
+fn conversation_verdict_registered_commands_bind_revision_membership_and_explicit_clear() {
+    let h = OwnedIpc::new();
+    let add_request = |ts: i64, status: i64| {
+        let trace = "123456789abcdef0123456789abcdef01";
+        let marker = json!([{"provider_id":"owned","model":"physical","trace_id":trace,
+            "attempt":1,"native_exact":{"version":1,"profile_id":"cn-web-raw-v1",
+                "account_id":"owned-verdict-slot","principal_hash":"a".repeat(64),
+                "source_function":"chat_v3","attempt":1,"upstream_post_started":false}}]);
+        let decision = json!({"schema_version":1,"kind":"exact_selection",
+            "phase":"native_exact_selected","captured_at_unix_ms":1,
+            "configured_strategy":"priority","personal_test":false,"classifier":null,
+            "intent":null,"sticky":null,"sticky_unavailable":false,"active_promoted":false,
+            "free_selector":false,"cascade_order_applied":false,"total_candidates":1,
+            "truncated":false,"omitted_candidates":0,"score_state":"not_applicable",
+            "candidates":[{"ordinal":0,"target":{"provider_id":"owned","model_alias":"alias",
+                "configured_upstream":"physical","exact_match":true}}]});
+        tauri::async_runtime::block_on(
+            sqlx::query_scalar::<_, i64>("INSERT INTO requests(ts,session_id,requested_model,routed_provider,routed_model,status,trace_id,route_intent,attempts_json,route_decision_json) VALUES(?,'owned-verdict-session','alias','owned','physical',?,?,'native_exact',?,?) RETURNING id")
+                .bind(ts)
+                .bind(status)
+                .bind(trace)
+                .bind(marker.to_string())
+                .bind(decision.to_string())
+                .fetch_one(h.db.pool()),
+        )
+        .unwrap()
+    };
+    // Keep a non-task row before the selected task so the corruption assertion
+    // below can represent a positive through ID that is still before its anchor.
+    h.seed(200);
+    let anchor = add_request(1, 200);
+    h.invoke(
+        "set_request_feedback",
+        json!({"input":{"request_id":anchor,"expected_revision":0,"confirmed_class":null,"outcome":"met_need"}}),
+    )
+    .unwrap();
+    let summary = h
+        .invoke(
+            "get_conversation_feedback",
+            json!({"filter":{},"page":null}),
+        )
+        .unwrap();
+    assert_eq!(summary["total_tasks"], 1);
+    let task = summary["tasks"][0]["task"].clone();
+    let get = || {
+        h.invoke("get_conversation_verdict", json!({"task":task}))
+            .expect("the selected real SQLite task must reach the verdict getter")
+    };
+    let set = |revision, membership: &Value, outcome: Value| {
+        h.invoke(
+            "set_conversation_verdict",
+            json!({"input":{"task":task,"expected_revision":revision,
+                "membership":membership,"outcome":outcome}}),
+        )
+    };
+    let first = get();
+    let previous_membership = &first["membership"];
+    assert_eq!(previous_membership.as_str().unwrap().len(), 64);
+    assert_eq!(
+        first,
+        json!({"task":task,"revision":0,"outcome":null,"source":null,"recorded_at_ms":null,
+            "evaluated_membership":null,"membership":previous_membership,
+            "through_request_id":anchor,"state":"unreviewed"})
+    );
+    let saved = set(0, previous_membership, json!("did_not_meet_need")).unwrap();
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["outcome"], "did_not_meet_need");
+    assert_eq!(saved["state"], "reviewed");
+    assert_eq!(saved["source"], "local_user");
+    assert_eq!(saved["evaluated_membership"], *previous_membership);
+    assert!(saved["recorded_at_ms"].as_i64().unwrap() > 0);
+    assert_eq!(get(), saved);
+    assert_eq!(
+        set(0, previous_membership, json!(null)).unwrap_err(),
+        json!("task_conflict")
+    );
+    assert_eq!(
+        h.invoke(
+            "set_conversation_verdict",
+            json!({"input":{"task":task,"expected_revision":1,"membership":previous_membership}})
+        )
+        .unwrap_err(),
+        json!("task_invalid_input")
+    );
+    assert_eq!(get(), saved);
+
+    let through = add_request(2, 499);
+    let continued = get();
+    assert_eq!(continued["revision"], 1);
+    assert_eq!(continued["state"], "continued");
+    assert_eq!(continued["outcome"], saved["outcome"]);
+    assert_eq!(continued["through_request_id"], through);
+    assert_ne!(continued["membership"], *previous_membership);
+    assert_eq!(continued["evaluated_membership"], *previous_membership);
+    assert_eq!(
+        set(1, previous_membership, json!(null)).unwrap_err(),
+        json!("task_conflict")
+    );
+    let cleared = set(1, &continued["membership"], json!(null)).unwrap();
+    assert_eq!(cleared["revision"], 2);
+    assert_eq!(cleared["state"], "unreviewed");
+    assert!(cleared["outcome"].is_null());
+    assert_eq!(cleared["evaluated_membership"], continued["membership"]);
+    assert_eq!(cleared, get());
+    let (history, request_outcome) = tauri::async_runtime::block_on(async {
+        let history = sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
+            "SELECT revision,anchor_request_id,through_request_id,outcome FROM conversation_verdict_revisions ORDER BY revision",
+        )
+        .fetch_all(h.db.pool())
+        .await
+        .unwrap();
+        let request_outcome = sqlx::query_scalar::<_, String>(
+            "SELECT outcome FROM request_feedback WHERE request_id=?",
+        )
+        .bind(anchor)
+        .fetch_one(h.db.pool())
+        .await
+        .unwrap();
+        (history, request_outcome)
+    });
+    assert_eq!(
+        history,
+        [
+            (1, anchor, anchor, Some("did_not_meet_need".into())),
+            (2, anchor, through, None)
+        ]
+    );
+    assert_eq!(request_outcome, "met_need");
+
+    // A stale membership may legitimately describe fewer current members, but
+    // its last request can never precede its immutable first-request anchor.
+    let corrupted = tauri::async_runtime::block_on(
+        sqlx::query("UPDATE conversation_verdict_revisions SET membership=?,through_request_id=? WHERE group_id=? AND revision=2")
+            .bind(previous_membership.as_str().unwrap())
+            .bind(anchor - 1)
+            .bind(task["group_id"].as_str().unwrap())
+            .execute(h.db.pool()),
+    )
+    .unwrap();
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        h.invoke("get_conversation_verdict", json!({"task":task}))
+            .unwrap_err(),
+        json!("task_storage_failed")
+    );
+
+    // MockRuntime has its own handler list. Independently check the native builder wiring.
+    let production = include_str!("../lib.rs")
+        .split_once(".invoke_handler(tauri::generate_handler![")
+        .and_then(|(_, rest)| rest.split_once("])"))
+        .expect("production handler list")
+        .0;
+    for name in ["get_conversation_verdict", "set_conversation_verdict"] {
+        let entry = format!("commands::{name},");
+        assert_eq!(
+            production
+                .lines()
+                .filter(|line| line.trim() == entry)
+                .count(),
+            1,
+            "{name} must appear once in the production builder"
+        );
     }
 }
 

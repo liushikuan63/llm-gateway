@@ -1,12 +1,14 @@
 //! Retained conversation facts, never a task-quality/fee/entitlement score.
 mod scope;
 mod types;
+pub mod verdict;
 use crate::audit::{self, Bind, RequestFilter};
 use futures_util::TryStreamExt;
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use types::Result;
 pub use types::*;
+pub use verdict::{get_verdict, set_verdict, VerdictInput, VerdictOutcome, VerdictView};
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 const MAX_ROWS: usize = audit::EXPORT_MAX_ROWS as usize;
 const COLUMNS:&str="r.id,r.ts,r.session_id,r.client,r.access_key_id,r.route_intent,r.routed_provider,r.routed_model,r.trace_id,r.status,

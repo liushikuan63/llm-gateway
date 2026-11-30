@@ -250,6 +250,7 @@ pub async fn run(pool: &SqlitePool) -> anyhow::Result<()> {
         .chain(super::request_feedback_schema::SCHEMA.iter())
         .chain(super::budget_schema::SCHEMA.iter())
         .chain(super::desktop_chat_receipt_schema::SCHEMA.iter())
+        .chain(super::conversation_verdict_schema::SCHEMA.iter())
     {
         sqlx::raw_sql(sql)
             .execute(pool)

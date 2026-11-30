@@ -12,7 +12,8 @@ import AuditUsageV2, { AuditBodyStatus, V2Count } from "./AuditUsageV2";
 import RequestFeedback from "./RequestFeedback";
 import RequestDecision from "./RequestDecision";
 import FeedbackCoverage from "./FeedbackCoverage";
-import ConversationFeedback from "./ConversationFeedback";
+import ConversationFeedback, { conversationFilterScope } from "./ConversationFeedback";
+import { useConversationVerdictOwner, type ConversationVerdictOwner } from "./conversationLease";
 import { api, AuditFilter, AuditPageV2, FeedbackCoverage as Coverage, formatMoney, SpendBucket, SpendByDimension, SpendDaily, StatsOverviewV2, TokenCalibration, UsageStatsV2 } from "../api";
 
 function errorText(error: unknown) {
@@ -124,10 +125,12 @@ export default function StatsPage(navigation: ClientUsageReviewNavigation) {
   // A pending native review owns its lease until it settles, even across navigation.
   // Unmount the rest of Stats on departure so polling and exports keep their lifecycle.
   const review = useClientUsageReview(navigation);
-  return navigation.active ? <StatsContent review={review}/> : null;
+  const verdictOwner = useConversationVerdictOwner(navigation);
+  // The final tab can stay active when two native navigation intents are batched.
+  return navigation.active ? <StatsContent key={navigation.navigationEpoch} review={review} verdictOwner={verdictOwner}/> : null;
 }
 
-function StatsContent({review}: {review: ReactNode}) {
+function StatsContent({review,verdictOwner}: {review: ReactNode;verdictOwner:ConversationVerdictOwner}) {
   const [stats, setStats] = useState<StatsOverviewV2 | null>(null);
   const [calibrations, setCalibrations] = useState<TokenCalibration[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -143,6 +146,7 @@ function StatsContent({review}: {review: ReactNode}) {
   //
   // 筛选条件与「本页条数 / 命中总数 / 还有更多」都放在这里。
   const [filter, setFilter] = useState<AuditFilter>({});
+  const filterIntent = useRef({filter, scopeEpoch: 0});
   const [coverage, setCoverage] = useState<{value: Coverage | null; filter: AuditFilter; error: string | null} | null>(null);
   const [auditRead, setAuditRead] = useState<{filter: AuditFilter; page: AuditPageV2 | null; failed: boolean} | null>(null);
   const [usageRead, setUsageRead] = useState<{filter: AuditFilter; value: UsageStatsV2 | null} | null>(null);
@@ -158,10 +162,16 @@ function StatsContent({review}: {review: ReactNode}) {
   const truncated = currentAudit?.page?.truncated ?? false;
   const canExport = !exporting && !currentAudit?.failed && (total ?? 0) > 0 && !timeError;
 
-  const patchFilter = (next: Partial<AuditFilter>) =>
-    // 换条件时**必须回到第一页**：留在第 3 页而结果只剩 5 条，
-    // 用户会看到一张空表，以为「没有记录」。
-    setFilter((prev) => ({ ...prev, ...next, offset: 0 }));
+  const applyFilter = (next: AuditFilter) => {
+    const previous = filterIntent.current;
+    const changed = conversationFilterScope(previous.filter) !== conversationFilterScope(next);
+    // Fence the old selection before React commits; A → B → A still needs a fresh view.
+    if (changed) verdictOwner.clearSelection();
+    filterIntent.current = {filter: next, scopeEpoch: previous.scopeEpoch + (changed ? 1 : 0)};
+    setFilter(next);
+  };
+  // A changed filter starts at the first audit page.
+  const patchFilter = (next: Partial<AuditFilter>) => applyFilter({ ...filterIntent.current.filter, ...next, offset: 0 });
 
   const changeTimes = (from: string, to: string) => {
     setFromTime(from); setToTime(to);
@@ -303,7 +313,7 @@ function StatsContent({review}: {review: ReactNode}) {
       <RequestTimingSummary value={stats?.request_timings}/>
       <RequestGenerationSummary value={stats?.request_timings}/>
       <FeedbackCoverage value={coverage?.filter === filter ? coverage.value : null} loading={refreshing} error={coverage?.filter === filter ? coverage.error : null}/>
-      <ConversationFeedback filter={filter}/>
+      <ConversationFeedback filter={filter} scopeEpoch={filterIntent.current.scopeEpoch} verdictOwner={verdictOwner}/>
       <div className="grid4" style={{ marginBottom: 14 }}>
         <div className="stat">
           <div className="k">近 24 小时请求</div>
@@ -644,7 +654,7 @@ function StatsContent({review}: {review: ReactNode}) {
               id="audit-reset"
               className="ghost"
               disabled={refreshing}
-              onClick={() => { setFilter({}); setFromTime(""); setToTime(""); setTimeError(null); }}
+              onClick={() => { applyFilter({}); setFromTime(""); setToTime(""); setTimeError(null); }}
             >
               重置筛选
             </button>
@@ -665,8 +675,8 @@ function StatsContent({review}: {review: ReactNode}) {
           </div>
           {timeError && <p role="alert" className="msg err">{timeError}</p>}
           <div className="row" style={{ marginTop: 10 }}>
-            <button id="audit-prev" disabled={refreshing || pageOffset === 0 || !!timeError} onClick={() => setFilter(prev => ({ ...prev, offset: Math.max(0, pageOffset - 120) }))}>上一页</button>
-            <button id="audit-next" disabled={refreshing || !truncated || !!timeError} onClick={() => setFilter(prev => ({ ...prev, offset: pageOffset + 120 }))}>下一页</button>
+            <button id="audit-prev" disabled={refreshing || pageOffset === 0 || !!timeError} onClick={() => applyFilter({ ...filterIntent.current.filter, offset: Math.max(0, pageOffset - 120) })}>上一页</button>
+            <button id="audit-next" disabled={refreshing || !truncated || !!timeError} onClick={() => applyFilter({ ...filterIntent.current.filter, offset: pageOffset + 120 })}>下一页</button>
             <span role="status">{total === undefined ? (currentAudit?.failed ? "审计列表读取失败" : "正在读取当前筛选") : <>当前 {rows.length ? `${formatNumber(pageOffset + 1)}–${formatNumber(pageOffset + rows.length)}` : "0"} / 共 {formatNumber(total)} 条</>}</span>
           </div>
           <div className="sub" style={{ marginTop: 6, marginBottom: 0 }}>

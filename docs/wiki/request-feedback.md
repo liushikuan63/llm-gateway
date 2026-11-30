@@ -124,6 +124,14 @@ S6／S8历史读回交叉收口：当前本地能力声明的配置修订变化�
 
 [归组集成测试](../../src-tauri/tests/conversation_feedback.rs)覆盖跨主体／区域／Key、完整留存、取消失败、当前反馈修订、同trace、分页／外来游标、缺记录、超限及无写入；[实际原生生产者测试](../../src-tauri/src/proxy/trae/gateway_tests.rs)用自有loopback产生原生审计再读回，命令宏以MockRuntime自有库验证。离线编译UI九场景和旧覆盖／S8历史兼容通过，独立审阅原型键Important已按红绿修复复核。它们不代表真实用户历史、六区全部可归组、WebView实装或质量汇总完成。r3已装及r4候选未纳入本切片，仍8/100，无新真实服务／认证、安装或新包。
 
+### 会话人工终评 R164 S3 S8
+
+在统计页筛选会话、选中一组请求后，用户可以显式读取该组的人工终评，选择「满足需求」「未满足需求」「不确定」，或明确清除已有结论。终评与逐请求反馈分开；统计覆盖率、模型质量分、排序权重和费用不由终评写入改变。
+
+[终评仓储](../../src-tauri/src/db/repo/conversation_feedback/verdict.rs)用完整会话标识和有序请求 ID 计算成员摘要，在同一个 SQLite 事务里核对摘要及预期修订，然后追加本机人工记录。续聊后，上一范围的结论标为「会话成员已变化」，保留原修订及其成员摘要；当前范围需要重新选择和保存。显式传入空结论才会追加清除修订，省略结论返回 `task_invalid_input`。修订或成员冲突返回 `task_conflict`；界面要求重新读取后由用户再次保存。
+
+新增表不会从历史审计或逐请求反馈回填终评。首条请求作为修订锚点；保留清理删除锚点时，外键级联删除对应修订，幸存请求不会自动接管旧结论。文件库迁移、SQLite 并发和清理、MockRuntime IPC、编译后的浏览器夹具分别验证这些边界；这些证据不覆盖正式数据库迁移、已安装客户端或真实用户标注。
+
 ### WorkBuddy／Qoder 发送时不透明回执（源码增量）
 
 前一只读调查已确认本地session／trace／provider／model本来就被保留；缺的是通用逐跳的发送主体合同，不是把临时上游UUID改叫稳定会话。现在[私有回执模块](../../src-tauri/src/proxy/subject_receipt.rs)复用两种transport当前已捕获的稳定主体摘要与内部账号槽，只在现有最后身份currentness fence后同步捕获。credential-generation fingerprint、headers、token、uid／email、授权快照都不进入该对象。它无Serialize，Debug遮蔽；AttemptRecord私有字段也serde skip，不改变认证、刷新、预算、外发body／headers或重试策略。

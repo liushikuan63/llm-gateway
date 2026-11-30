@@ -1,5 +1,7 @@
 import {useEffect,useRef,useState} from "react";
 import {api,AuditFilter,ConversationCounts,ConversationSummary,ConversationTaskRef,ConversationRequestPage} from "../api";
+import ConversationVerdict from "../components/ConversationVerdict";
+import type {ConversationVerdictOwner} from "./conversationLease";
 
 const count=(x:unknown):x is number=>typeof x==="number"&&Number.isSafeInteger(x)&&x>=0;
 const nullableText=(s:unknown)=>s===null||(typeof s==="string"&&s.length<=256&&!s.includes("://")&&!/[\u0000-\u001f\u007f]/.test(s));
@@ -39,27 +41,36 @@ const message=(e:unknown)=>ownText(ERRORS,typeof e==="string"?e:"","会话数据
 const time=(seconds:number)=>{const d=new Date(seconds*1000);return Number.isFinite(d.getTime())?d.toLocaleString():"时间未知";};
 const reason:Record<string,string>={missing_session:"缺少会话关联",invalid_session:"会话标识不可确认",isolation_unrecorded:"未记录主体隔离依据",isolation_invalid:"主体隔离依据无效或版本不支持",caller_scope_unknown:"访问范围不明",invalid_record:"记录不可确认"};
 
-/** Explicit read only: the regular audit poll never scans task histories. */
-export default function ConversationFeedback({filter}:{filter:AuditFilter}){
- // Audit table pagination does not change the conversation filter. A different
- // filter owns a new view, even if a read from the old view is still pending.
- const scope=JSON.stringify([
+export function conversationFilterScope(filter:AuditFilter){
+ return JSON.stringify([
   filter.from_ts??null,filter.to_ts??null,filter.provider??null,filter.model??null,filter.status??null,
   filter.currency??null,filter.min_cost??null,filter.max_cost??null,filter.only_errors===true,filter.only_fallbacks===true,
  ]);
- return <ConversationFeedbackView key={scope} filter={filter}/>;
 }
 
-function ConversationFeedbackView({filter}:{filter:AuditFilter}){
+/** Explicit read only: the regular audit poll never scans task histories. */
+export default function ConversationFeedback({filter,scopeEpoch,verdictOwner}:{filter:AuditFilter;scopeEpoch:number;verdictOwner:ConversationVerdictOwner}){
+ const scope=conversationFilterScope(filter);
+ return <ConversationFeedbackView key={scopeEpoch} filter={filter} scope={scope} verdictOwner={verdictOwner}/>;
+}
+
+function ConversationFeedbackView({filter,scope,verdictOwner}:{filter:AuditFilter;scope:string;verdictOwner:ConversationVerdictOwner}){
  const [{value,error,offset},setSummary]=useState<{value:ConversationSummary|null;error:string|null;offset:number}>({value:null,error:null,offset:0});
  const [busy,setBusy]=useState(false);
  const [selected,setSelected]=useState<ConversationTaskRef|null>(null),[detail,setDetail]=useState<ConversationRequestPage|null>(null),[detailError,setDetailError]=useState<string|null>(null);
  const alive=useRef(false),flight=useRef(false),generation=useRef(0);
+ const releaseSelection=useRef<(() => void)|null>(null);
  const stale=value!==null&&error!==null;
- useEffect(()=>{alive.current=true;return()=>{alive.current=false;generation.current++;};},[]);
+ useEffect(()=>{
+  alive.current=true;
+  return()=>{alive.current=false;generation.current++;releaseSelection.current?.();};
+ },[]);
  const ownsRead=(job:number)=>alive.current&&generation.current===job;
  const read=async(pageOffset:number)=>{
   if(flight.current)return;
+  // A parent refresh withdraws the verified summary and its selection immediately.
+  releaseSelection.current?.();releaseSelection.current=null;
+  setSelected(null);setDetail(null);setDetailError(null);
   flight.current=true;setBusy(true);const job=++generation.current;
   try{
    const result=await api.getConversationFeedback({...filter,limit:undefined,offset:undefined},{limit:50,offset:pageOffset});
@@ -73,7 +84,6 @@ function ConversationFeedbackView({filter}:{filter:AuditFilter}){
    }
   }finally{
    if(ownsRead(job)){
-    setSelected(null);setDetail(null);setDetailError(null);
     flight.current=false;setBusy(false);
    }
   }
@@ -82,7 +92,9 @@ function ConversationFeedbackView({filter}:{filter:AuditFilter}){
   if(!stale&&value)void read(pageOffset);
  };
  const readRequests=async(task:ConversationTaskRef,after?:number)=>{
-  if(flight.current||stale||!value)return;flight.current=true;setBusy(true);setSelected(task);setDetail(null);setDetailError(null);const job=++generation.current;
+  if(flight.current||stale||!value)return;
+  releaseSelection.current=verdictOwner.select(task,scope);
+  flight.current=true;setBusy(true);setSelected(task);setDetail(null);setDetailError(null);const job=++generation.current;
   try{const result=await api.getConversationRequests(task,{...filter,limit:undefined,offset:undefined},after??null,100);
    if(!ownsRead(job))return;
    if(!validRows(result,task,after))throw Error("invalid_projection");setDetail(result);
@@ -113,6 +125,7 @@ function ConversationFeedbackView({filter}:{filter:AuditFilter}){
    <button type="button" disabled={busy||stale||!value.has_more} onClick={()=>readPage(value.offset+50)}>会话任务下一页</button>
   </>}
   {!stale&&selected&&<section aria-label="会话请求明细"><h4>会话请求明细：{selected.session_id}</h4><p>每个审计ID仅计一次；同trace的不同请求保留，不把上游重试次数算成新任务。原审计明细及原始回执仍保留，未改写。</p>
+   <ConversationVerdict task={selected} scope={scope} owner={verdictOwner}/>
    {detailError&&<p role="alert">{detailError}</p>}
    {detail&&<><p>该范围现存 {detail.total_requests} 条请求；本页 {detail.rows.length} 条。</p><div style={{overflowX:"auto"}} tabIndex={0} role="region" aria-label="会话请求表格"><table><thead><tr><th>请求ID / 时间</th><th>配置目标</th><th>状态</th><th>人工反馈</th><th>筛选关系</th></tr></thead><tbody>{detail.rows.map(r=><tr key={r.id}><td>#{r.id} · {time(r.ts)}<small style={{display:"block"}}>trace {r.trace_id??"未知"}</small></td><td>{r.routed_provider??"未知"} / {r.routed_model??"未知"}</td><td>{r.status??"未知"}</td><td>{r.feedback_unavailable?"反馈不可用":r.outcome==="met_need"?"满足":r.outcome==="did_not_meet_need"?"未满足":r.outcome==="unsure"?"不确定":"未评价"}；修订 {r.feedback_revision??"未记录"}</td><td>{r.matches_filter?"匹配当前筛选":"会话上下文（筛选外）"}</td></tr>)}</tbody></table></div>
     <button type="button" disabled={busy} onClick={()=>void readRequests(selected)}>会话请求首页</button><button type="button" disabled={busy||!detail.has_more} onClick={()=>void readRequests(selected,detail.next_cursor??undefined)}>会话请求下一页</button>
