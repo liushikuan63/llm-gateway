@@ -1305,6 +1305,232 @@ async fn n2_window_ollama_streaming_preview_matches_dispatch() {
 }
 
 #[tokio::test]
+async fn n2_gemini_window_and_stream_preview_matches_native_dispatch() {
+    for stream in [false, true] {
+        for (window, supports_stream, exclusion, error_type) in [
+            (
+                1024,
+                true,
+                Some("context_window_insufficient"),
+                Some("context_length_exceeded"),
+            ),
+            (32_768, true, None, None),
+            (0, true, None, None),
+            (
+                32_768,
+                false,
+                stream.then_some("stream_transport_unsupported"),
+                stream.then_some("model_capability_unavailable"),
+            ),
+        ] {
+            let f = Owned::new().await;
+            let result = std::panic::AssertUnwindSafe(async {
+                let providers = repo::list_providers(f.state.db.pool()).await.unwrap();
+                for mut provider in providers {
+                    provider.enabled = provider.id == "text";
+                    if provider.enabled {
+                        assert!(provider.runtime_id.is_none());
+                        assert_eq!(provider.models.len(), 1);
+                        provider.models[0].context_window = window;
+                        provider.models[0].supports_stream = supports_stream;
+                    }
+                    repo::upsert_provider(f.state.db.pool(), &provider).await.unwrap();
+                }
+                f.state.reload_providers().await.unwrap();
+                {
+                    let mut cfg = f.state.cfg.write();
+                    cfg.smart_routing.enabled = false;
+                    cfg.smart_routing.prompt_refine.enabled = false;
+                    cfg.search.enabled = false;
+                    cfg.failover_enabled = false;
+                    cfg.compact_threshold_tokens = u32::MAX;
+                    cfg.compact_keep_recent = 1_000;
+                }
+                let body = json!({
+                    "model":"not-the-path-model",
+                    "stream":!stream,
+                    "systemInstruction":{"parts":[{"text":"owned Gemini system"}]},
+                    "contents":[{"role":"user","parts":[{"text":"x".repeat(8192)}]}],
+                    "generationConfig":{"maxOutputTokens":16}
+                });
+                let inbound = serde_json::from_value::<llm_gateway_lib::protocol::gemini_inbound::GeminiInboundRequest>(body.clone()).unwrap();
+                let request = llm_gateway_lib::protocol::gemini_inbound::to_internal("owned-model", &inbound, stream).unwrap();
+                let expected_messages = json!([
+                    {"role":"system","content":"owned Gemini system"},
+                    {"role":"user","content":"x".repeat(8192)}
+                ]);
+                assert_eq!(request.model, "owned-model");
+                assert_eq!(request.stream, stream);
+                assert_eq!(request.max_tokens, Some(16));
+                assert_eq!(serde_json::to_value(&request.messages).unwrap(), expected_messages);
+                let before = f.counts().await;
+                assert_eq!(before, vec![0, 0, 0, 0]);
+                let health = serde_json::to_value(f.state.health.snapshot()).unwrap();
+                deny_preview_writes(&f, true).await;
+                let guards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'owned_readonly_%'")
+                    .fetch_one(f.state.db.pool()).await.unwrap();
+                assert_eq!(guards, 12);
+                let preview = f.state.preview_routing_request(RequestPreviewInput {
+                    request, access_key_id: None, strategy: None, include_session: false, session_id: None,
+                }).await;
+                deny_preview_writes(&f, false).await;
+                let preview = preview.unwrap();
+                assert_eq!(f.counts().await, before);
+                assert_eq!(serde_json::to_value(f.state.health.snapshot()).unwrap(), health);
+                assert!(f.calls.lock().unwrap().is_empty());
+                assert_eq!(preview.mode, "offline_supplied_messages");
+                assert!(preview.context.is_none());
+                assert_eq!(preview.trimmed_messages, 0);
+                assert!(preview.estimated_prompt_tokens > 1024);
+                assert!(preview.estimated_prompt_tokens + preview.fixed_reserve_tokens < 32_768);
+                assert_eq!(preview.gate_issue, (window == 1024).then_some("context_window_insufficient"));
+                assert_eq!(preview.rows.len(), 1);
+                let row = &preview.rows[0];
+                assert_eq!(row.provider_id, "text");
+                assert_eq!(row.configured_upstream, "text-physical");
+                assert_eq!(row.exclusion_reason, exclusion);
+                assert_eq!(row.eligible, exclusion.is_none());
+                assert_eq!(row.ordinal, exclusion.is_none().then_some(1));
+                if exclusion.is_some() {
+                    assert!(row.score.is_none() && row.breakdown.is_none());
+                } else {
+                    assert!(row.score.is_some() && row.breakdown.is_some());
+                }
+                let action = if stream { "streamGenerateContent" } else { "generateContent" };
+                let response = reqwest::Client::builder().no_proxy()
+                    .timeout(std::time::Duration::from_secs(10)).build().unwrap()
+                    .post(format!("{}/v1beta/models/owned-model:{action}?alt=sse", f.base))
+                    .bearer_auth("owned-preview-key")
+                    .header("x-session-id", format!("owned-gemini-{stream}-{window}-{supports_stream}"))
+                    .json(&body).send().await.unwrap();
+                let status = response.status();
+                let content_type = response.headers().get("content-type").unwrap().to_str().unwrap().to_owned();
+                let output = response.text().await.unwrap();
+                if let Some(error_type) = error_type {
+                    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{output}");
+                    let error: Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(error["error"]["type"], error_type);
+                } else {
+                    assert_eq!(status, reqwest::StatusCode::OK, "{output}");
+                    if stream {
+                        assert!(content_type.starts_with("text/event-stream"));
+                        assert!(!output.contains("[DONE]"));
+                        let frames: Vec<Value> = output.lines().filter_map(|line| line.strip_prefix("data: "))
+                            .map(|data| serde_json::from_str(data).unwrap()).collect();
+                        assert!(!frames.is_empty());
+                        let text: String = frames.iter().filter_map(|frame| frame["candidates"][0]["content"]["parts"][0]["text"].as_str()).collect();
+                        assert_eq!(text, "owned preview reply");
+                        let last = frames.last().unwrap();
+                        assert_eq!(last["candidates"][0]["finishReason"], "STOP");
+                        assert_eq!(last["usageMetadata"]["totalTokenCount"], 5);
+                    } else {
+                        assert!(content_type.starts_with("application/json"));
+                        let reply: Value = serde_json::from_str(&output).unwrap();
+                        assert_eq!(reply["candidates"][0]["content"]["role"], "model");
+                        assert_eq!(reply["candidates"][0]["content"]["parts"], json!([{"text":"owned preview reply"}]));
+                        assert_eq!(reply["candidates"][0]["finishReason"], "STOP");
+                        assert_eq!(reply["modelVersion"], "text-physical");
+                        assert!(reply.get("choices").is_none());
+                    }
+                }
+                let calls = f.calls.lock().unwrap();
+                assert_eq!(calls.len(), usize::from(error_type.is_none()));
+                if let Some((target, wire)) = calls.first() {
+                    assert_eq!(target, &row.provider_id);
+                    assert_eq!(wire["model"], row.configured_upstream);
+                    assert_eq!(wire["messages"], expected_messages);
+                    assert_eq!(wire["max_tokens"], 16);
+                    assert_eq!(wire["stream"], stream);
+                }
+                eprintln!("N2_GEMINI_WINDOW stream={stream} window={window} supports_stream={supports_stream} exclusion={} preview_posts=0 guarded_tables=4 guarded_operations=12 preview_mutations=0 health_unchanged=true status={} physical_posts={}", exclusion.unwrap_or("none"), status.as_u16(), calls.len());
+            }).catch_unwind().await;
+            f.finish(result).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn n2_gemini_media_tools_preview_matches_native_dispatch() {
+    for (image, tools) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = Owned::new().await;
+        let result = std::panic::AssertUnwindSafe(async {
+            {
+                let mut cfg = f.state.cfg.write();
+                cfg.smart_routing.enabled = false;
+                cfg.smart_routing.prompt_refine.enabled = false;
+                cfg.search.enabled = false;
+                cfg.failover_enabled = false;
+            }
+            let mut parts = vec![json!({"text":"owned Gemini shape"})];
+            if image {
+                parts.push(json!({"inlineData":{"mimeType":"image/png","data":"AAAA"}}));
+            }
+            let mut body = json!({
+                "contents":[{"role":"user","parts":parts}],
+                "generationConfig":{"maxOutputTokens":16}
+            });
+            if tools {
+                body["tools"] = json!([{"functionDeclarations":[
+                    {"name":"owned_tool","parameters":{"type":"object"}},
+                    {"name":"unselected_tool","parameters":{"type":"object"}}
+                ]}]);
+                body["toolConfig"] = json!({"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["owned_tool"]}});
+            }
+            let inbound = serde_json::from_value::<llm_gateway_lib::protocol::gemini_inbound::GeminiInboundRequest>(body.clone()).unwrap();
+            let request = llm_gateway_lib::protocol::gemini_inbound::to_internal("auto", &inbound, false).unwrap();
+            assert_eq!(request.tools.is_some(), tools);
+            let before = f.counts().await;
+            assert_eq!(before, vec![0, 0, 0, 0]);
+            let health = serde_json::to_value(f.state.health.snapshot()).unwrap();
+            deny_preview_writes(&f, true).await;
+            let preview = f.state.preview_routing_request(RequestPreviewInput {
+                request, access_key_id: None, strategy: None, include_session: false, session_id: None,
+            }).await;
+            deny_preview_writes(&f, false).await;
+            let preview = preview.unwrap();
+            assert_eq!(f.counts().await, before);
+            assert_eq!(serde_json::to_value(f.state.health.snapshot()).unwrap(), health);
+            assert!(f.calls.lock().unwrap().is_empty());
+            let first = preview.rows.iter().find(|row| row.ordinal == Some(1)).unwrap();
+            assert_eq!(first.provider_id, if image || tools { "vision" } else { "text" });
+            let text = preview.rows.iter().find(|row| row.provider_id == "text").unwrap();
+            assert_eq!(text.eligible, !image && !tools);
+            assert_eq!(text.exclusion_reason, (image || tools).then_some("model_capability_missing"));
+            let response = reqwest::Client::builder().no_proxy()
+                .timeout(std::time::Duration::from_secs(10)).build().unwrap()
+                .post(format!("{}/v1beta/models/auto:generateContent", f.base))
+                .bearer_auth("owned-preview-key")
+                .json(&body).send().await.unwrap();
+            let status = response.status();
+            let reply: Value = response.json().await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+            assert_eq!(reply["candidates"][0]["content"]["parts"], json!([{"text":"owned preview reply"}]));
+            let calls = f.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, first.provider_id);
+            let wire = &calls[0].1;
+            assert_eq!(wire["model"], first.configured_upstream);
+            assert_eq!(wire["max_tokens"], 16);
+            assert_eq!(wire["stream"], false);
+            assert_eq!(wire.get("tools").is_some(), tools);
+            assert_eq!(wire.get("tool_choice").is_some(), tools);
+            if tools {
+                assert_eq!(wire["tools"], json!([{"type":"function","function":{"name":"owned_tool","parameters":{"type":"object"}}}]));
+                assert_eq!(wire["tool_choice"], json!("required"));
+            }
+            let content = if image {
+                json!([{"type":"text","text":"owned Gemini shape"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}])
+            } else {
+                json!("owned Gemini shape")
+            };
+            assert_eq!(wire["messages"], json!([{"role":"user","content":content}]));
+            eprintln!("N2_GEMINI_SHAPE image={image} tools={tools} preview_posts=0 preview_mutations=0 health_unchanged=true status=200 physical_posts=1 target={}", calls[0].0);
+        }).catch_unwind().await;
+        f.finish(result).await;
+    }
+}
+
+#[tokio::test]
 async fn n2_window_responses_buffered_preview_matches_dispatch() {
     // Responses string input has an explicit common-Chat projection. Its parser
     // is private: exercise the real ingress over HTTP and compare the captured

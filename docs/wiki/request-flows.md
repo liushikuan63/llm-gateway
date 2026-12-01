@@ -513,6 +513,16 @@ ChatResult 与 TS 消费方新增可选 finish_reason、response_metadata：非�
 
 每个对照使用独立的自有 loopback、内存 SQLite 和会话，预演前后核对四表计数、十二个写入拒绝触发器覆盖下的调用、选定目标健康快照及零上游调用；四表是 `sessions`、`session_messages`、`requests`、`usage_daily`。实际发送后另核对 Responses 完成形状、文本以及上游物理模型、消息、输出上限和非流式属性与本次预演投影一致。写入保护只适用于该次预演及这四张表，不扩展为全库无副作用；实际发送仍可按原流程保存会话和请求。本地测试不覆盖 `instructions` 的严格完整历史、Responses 原生 item／工具／媒体、远程压缩、流式、账号运行时或真实服务，也不改变公共预演合同。
 
+### Gemini 原生入站与统一预演的投影对照
+
+公共预演仍只接受统一 `ChatRequest`，没有新增 Gemini 原生 JSON 预演 API 或界面。[Gemini 对照用例](../../src-tauri/tests/request_preview.rs) 将自有原生 JSON 经现有 `gemini_inbound::to_internal` 转为预演输入，再把同一份原生 JSON 发往真实本地 `/v1beta/models/{model}:{action}`，核对预演资格、实际 HTTP 结果及捕获的上游请求；不是只比较转换函数的两份输出。
+
+窗口／传输包含 8 组独立夹具：buffered 和 stream 分别对照窗口 `1024`、`32768`、`0`，并在 `32768` 下关闭目标流式能力。单条 8192 字符用户消息与 systemInstruction 保持不可裁剪；已知小窗口返回 HTTP 400／零上游 POST，流式能力关闭仅拒绝流式请求，其余按现有本地策略返回 HTTP 200／一次上游 POST。原始请求故意携带与路径矛盾的 `model`／`stream`，并使用 `alt=sse`；核对模型与动作以路径为准，`generateContent` 不因查询参数变为流式。buffered 核对 Gemini 完成形状，stream 核对 SSE 文本、STOP／usage 终帧且没有 OpenAI `[DONE]`。窗口 `0` 仍是未知，不证明容量足够。
+
+另有纯文本、inlineData 图片、函数工具、图片加工具 4 组非流式对照：纯文本命中 text，带图片或工具命中 vision；上游 data URL、消息和输出上限不得丢失。`allowedFunctionNames` 从两个声明中仅保留一个允许工具，`ANY` 沿共享转换器投影为 `"required"`，不伪称额外的命名工具控制。
+
+12 组均在预演阶段启用四表写入拒绝触发器，并核对四表计数、完整本地目标健康快照不变、上游零 POST；实际发送阶段按每组独立次数断言。四表及保护范围同上，实际发送仍可持久化。该证据仅限普通 HTTP 上游与受测消息投影；不覆盖 Gemini 账号入站最终控制、原生 raw exact、托管工具、真实供应商、安装版或在线试跑，不据此宣称完整 N2 已完成。
+
 ### R5-P 普通 OpenAI Chat 的账号入站形状
 
 普通 OpenAI Chat 在转换成统一消息前，暂存内容项是否会被转换丢弃或补默认值，以及工具调用是否缺少字符串 ID 或函数名。这两个标志只供本次路由检查，不参与请求序列化、缓存键或去重指纹。
