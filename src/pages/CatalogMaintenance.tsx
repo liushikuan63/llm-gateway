@@ -84,7 +84,7 @@ export default function CatalogMaintenance({ providers, locked, onChanged }: {
       const result = await api.scanCatalog(id);
       if (!mounted.current) return;
       setNotice(`${statuses[result.status] ?? result.status}${result.failure_kind ? `；${result.failure_kind}` : ""}${result.summary?.applied ? `：新增${result.summary.added}，自动配置${result.summary.configured}，撤销免费资格${result.summary.revoked}` : ""}`);
-      if (!await loadState(false, "扫描失败：")) return;
+      if (!await loadState(false, "扫描后状态读取失败：") || !mounted.current) return;
       setRefresh(value => value + 1); await onChanged();
     } catch (cause) { if (mounted.current) setError(`扫描失败：${errorText(cause)}`); }
     finally { if (mounted.current) setScanning(null); }
@@ -129,7 +129,7 @@ export default function CatalogMaintenance({ providers, locked, onChanged }: {
     <p className="muted">free 后缀和名称仅用于发现线索。收费或未知模型即使带 free，也不会获得免费资格；价格观察过期后也不能自动路由。空、部分或非法分页响应不会推进缺失确认。</p>
     {loading ? <p role="status">正在读取本地库存…</p> : inventory && <>
       <p>匹配 {inventory.total} 项{inventory.total > 0 ? `，显示 ${offset + 1}–${offset + inventory.entries.length}` : ""}</p>
-      <div className="catalog-table"><table><thead><tr><th>模型 / 上游标识</th><th>费用事实</th><th>生命周期</th><th>模型管理</th><th>观察时间</th></tr></thead><tbody>
+      <div className="catalog-table" role="region" aria-label="模型目录库存" tabIndex={0}><table><thead><tr><th>模型 / 上游标识</th><th>费用事实</th><th>生命周期</th><th>模型管理</th><th>观察时间</th></tr></thead><tbody>
         {inventory.entries.map(entry => <tr key={entry.upstream_id}>
           <td><strong>{entry.name || entry.upstream_id}</strong><br /><code>{entry.upstream_id}</code><br />{entry.context_window || "未知"} tokens · {entry.model_type ?? "用途未知"}{entry.free_name_hint ? " · free名称线索" : ""}</td>
           <td>{entry.fee_status === "free" ? entry.fee_expires_at != null && entry.fee_expires_at > Date.now() && entry.observed_at <= Date.now() ? "已确证免费" : "免费观察已过期" : entry.fee_status === "paid" ? "收费" : "费用未知"}<br />{entry.source_contract}<br />{entry.fee_reason_codes.join("、")}</td>

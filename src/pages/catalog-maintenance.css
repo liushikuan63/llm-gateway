@@ -9,7 +9,7 @@
 .catalog-status dt { color: var(--muted); font-size: 12px; }
 .catalog-status dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .catalog-table { overflow-x: auto; }
-.catalog-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.catalog-table table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 12px; }
 .catalog-table th, .catalog-table td { text-align: left; padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .catalog-table code { overflow-wrap: anywhere; }
 @media (max-width: 600px) { .catalog-maintenance { padding: 12px; } .catalog-controls label { flex-wrap: wrap; } }

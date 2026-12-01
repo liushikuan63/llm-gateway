@@ -16,7 +16,7 @@ async function verifyCatalogMaintenance(browser,baseUrl,output,errors,fixture) {
   const stored=localStorage.getItem('owned-catalog-settings');
   window.__fixtureConfig.catalog_maintenance=stored?JSON.parse(stored):{enabled:false,provider_ids:[]};
   const calls=[];const now=Date.now();let resolveScan;
-  window.__catalogFixture={calls,failSave:false,hold:false,holdState:!stored,pendingStates:[],holdSave:false,releaseSave:null,failState:new URL(location.href).searchParams.has('ownedCatalogReadFailure'),added:205,parentLoads:0};
+  window.__catalogFixture={calls,failSave:false,failScan:false,hold:false,holdState:!stored,pendingStates:[],holdSave:false,releaseSave:null,failState:new URL(location.href).searchParams.has('ownedCatalogReadFailure'),added:205,parentLoads:0};
   const entry=(id,fee,extra={})=>({upstream_id:id,name:id,context_window:32768,model_type:'chat',fee_status:fee,fee_reason_codes:[],source_contract:'openrouter_full_v1',observed_at:now,fee_expires_at:fee==='free'?now+86400000:null,lifecycle:'active',missing_confirmations:0,free_name_hint:id.endsWith(':free'),aliases:[],...extra});
   const entries=[entry('owned/zero:free','free',{aliases:[{alias:'user-alias',enabled:false,managed_by:'catalog',user_override:'disabled'}]}),entry('owned/paid:free','paid'),entry('owned/unknown:free','unknown'),entry('owned/expired','free',{fee_expires_at:now-1,lifecycle:'soft_offline',missing_confirmations:2}),entry('owned/other','unknown')];
   const state=()=>({settings:structuredClone(window.__fixtureConfig.catalog_maintenance),statuses:[{provider_id:'openrouter',status:resolveScan?'running':'complete',last_attempt_at:now,last_complete_success_at:now-1000,next_due_at:now+86400000,next_retry_at:null,failure_kind:null,warning_codes:[],counters:{added:window.__catalogFixture.added,updated:209,configured:3,revoked:11,missing_pending:107,soft_offline:31},run_id:'fixture-run',fence:1,clock_anomaly:false,runtime_pending:false}]});
@@ -43,6 +43,7 @@ async function verifyCatalogMaintenance(browser,baseUrl,output,errors,fixture) {
     return{entries:filtered.slice(args.offset,args.offset+100),total:filtered.length,offset:args.offset,limit:100};
    }
    if(command==='scan_catalog_maintenance'){
+    if(window.__catalogFixture.failScan)throw Error('owned catalog scan failure');
     if(window.__catalogFixture.hold)return new Promise(resolve=>{resolveScan=resolve;});
     return{status:'complete',summary:{applied:true,added:5,configured:1,revoked:0},failure_kind:null};
    }
@@ -229,11 +230,62 @@ async function verifyCatalogMaintenance(browser,baseUrl,output,errors,fixture) {
   });
   await panel.getByRole('status').filter({hasText:'正在读取本地库存'}).waitFor({state:'hidden'});
   const scanReadCounts=()=>page.evaluate(()=>({parentLoads:window.__catalogFixture.parentLoads,inventoryReads:window.__catalogFixture.calls.filter(call=>call.command==='catalog_inventory').length}));
+  await page.evaluate(()=>window.__catalogFixture.hold=false);
+  proof.scanSaveInterleavings=[];
+  for(const failure of [null,'owned scan-state superseded failure']){
+   await automatic.uncheck();
+   await page.evaluate(()=>window.__catalogFixture.holdState=true);
+   await panel.getByRole('button',{name:'手动读取目录',exact:true}).click();
+   await page.waitForFunction(()=>window.__catalogFixture.pendingStates.length===1);
+   const snapshot=await page.evaluate(()=>window.__catalogFixture.pendingStates[0].snapshot.settings);
+   assert.equal(snapshot.enabled,true);
+   await page.evaluate(()=>{window.__catalogFixture.holdState=false;window.__catalogFixture.added=211;});
+   await save.click();
+   await panel.getByRole('status').filter({hasText:'维护配置已保存'}).waitFor();
+   await counter(211).waitFor();
+   assert.equal(await settleStates(failure),1);
+   const after={failure,automatic:await automatic.isChecked(),saveDisabled:await save.isDisabled(),alerts:await panel.getByRole('alert').allTextContents(),...await page.evaluate(()=>({memory:structuredClone(window.__fixtureConfig.catalog_maintenance),persisted:JSON.parse(localStorage.getItem('owned-catalog-settings'))}))};
+   assert.equal(after.automatic,false);assert.equal(after.saveDisabled,true);assert.deepEqual(after.alerts,[]);
+   assert.deepEqual(after.memory,{enabled:false,provider_ids:['openrouter']});assert.deepEqual(after.persisted,after.memory);
+   assert(await counter(211).isVisible(),'a scan-state read superseded by save must not overwrite saved counters');
+   proof.scanSaveInterleavings.push(after);
+   await automatic.check();await save.click();
+   await panel.getByRole('status').filter({hasText:'维护配置已保存'}).waitFor();
+  }
+  proof.checks.push('scan-state-success-and-error-superseded-by-save-preserve-the-saved-view-draft-and-storage');
+  proof.unmountedStateReads=[];
+  for(const failure of [null,'owned unmounted scan-state failure']){
+   await page.evaluate(()=>window.__catalogFixture.holdState=true);
+   await panel.getByRole('button',{name:'手动读取目录',exact:true}).click();
+   await page.waitForFunction(()=>window.__catalogFixture.pendingStates.length===1);
+   await page.getByRole('navigation',{name:'主导航'}).getByRole('button',{name:'本地诊断',exact:true}).click();
+   await panel.waitFor({state:'detached'});
+   const before=await scanReadCounts();
+   assert.equal(await settleStates(failure),1);
+   const after=await scanReadCounts();
+   proof.unmountedStateReads.push({failure,before,after});
+   assert.deepEqual(after,before,'a scan-state result after unmount must not reload the parent or inventory');
+   assert.equal(await page.getByRole('alert').filter({hasText:'owned unmounted scan-state failure'}).count(),0);
+   await page.evaluate(()=>{window.__catalogFixture.holdState=false;window.__catalogFixture.added=205;});
+   await page.getByRole('navigation',{name:'主导航'}).getByRole('button',{name:'供应商',exact:true}).click();
+   await counter(205).waitFor();await fee('已确证免费').waitFor();
+  }
+  proof.checks.push('unmounted-scan-state-success-and-error-never-trigger-parent-or-inventory-reloads');
+  await page.waitForFunction(()=>!Array.from(document.querySelectorAll('.catalog-maintenance [role="status"]')).some(el=>el.textContent.includes('正在读取本地库存')));
+  proof.scanFailure={before:await scanReadCounts(),stateReads:await page.evaluate(()=>window.__catalogFixture.calls.filter(call=>call.command==='catalog_maintenance_status').length)};
+  await page.evaluate(()=>window.__catalogFixture.failScan=true);
+  await panel.getByRole('button',{name:'手动读取目录',exact:true}).click();
+  await panel.getByRole('alert').filter({hasText:'扫描失败：owned catalog scan failure'}).waitFor();
+  assert.deepEqual(await scanReadCounts(),proof.scanFailure.before,'a rejected scan IPC must not start follow-up reads');
+  assert.equal(await page.evaluate(()=>window.__catalogFixture.calls.filter(call=>call.command==='catalog_maintenance_status').length),proof.scanFailure.stateReads);
+  assert.equal(await panel.getByRole('status').filter({hasText:'新增5，自动配置1'}).count(),0);
+  await page.evaluate(()=>window.__catalogFixture.failScan=false);
+  proof.checks.push('rejected-scan-ipc-is-labelled-as-scan-failure-and-never-starts-state-or-inventory-reads');
   proof.scanReadFailure={before:await scanReadCounts()};
   await page.evaluate(()=>{window.__catalogFixture.hold=false;window.__catalogFixture.failState=true;});
   await panel.getByRole('button',{name:'手动读取目录',exact:true}).click();
-  await panel.getByRole('alert').filter({hasText:'扫描失败：owned current catalog read failure'}).waitFor();
-  await page.waitForTimeout(200);
+  await panel.getByRole('alert').filter({hasText:'扫描后状态读取失败：owned current catalog read failure'}).waitFor();
+  await page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
   proof.scanReadFailure.after=await scanReadCounts();
   assert.deepEqual(proof.scanReadFailure.after,proof.scanReadFailure.before,'a failed scan-state read must stop inventory refresh and the parent reload');
   await page.evaluate(()=>window.__catalogFixture.failState=false);
@@ -266,6 +318,16 @@ async function verifyCatalogMaintenance(browser,baseUrl,output,errors,fixture) {
   await page.setViewportSize({width:390,height:2300});
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'catalog panel must not widen the document');
   await panel.screenshot({path:path.join(output,'catalog-maintenance-390.png')});proof.screenshots.push('catalog-maintenance-390.png');
+  const inventoryRegion=panel.getByRole('region',{name:'模型目录库存',exact:true});
+  proof.mobileTableBefore=await inventoryRegion.evaluate(el=>({clientWidth:el.clientWidth,scrollWidth:el.scrollWidth,scrollLeft:el.scrollLeft}));
+  assert(proof.mobileTableBefore.scrollWidth>proof.mobileTableBefore.clientWidth,'the mobile inventory keeps a readable table width in a local scroll region');
+  await inventoryRegion.focus();assert(await inventoryRegion.evaluate(el=>el===document.activeElement));
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(()=>document.querySelector('.catalog-table').scrollLeft>0);
+  proof.mobileTableAfter=await inventoryRegion.evaluate(el=>({clientWidth:el.clientWidth,scrollWidth:el.scrollWidth,scrollLeft:el.scrollLeft}));
+  await panel.screenshot({path:path.join(output,'catalog-maintenance-390-table-scroll.png')});proof.screenshots.push('catalog-maintenance-390-table-scroll.png');
+  assert(proof.mobileTableAfter.scrollLeft>0,'the inventory region must scroll horizontally with the keyboard');
+  proof.checks.push('390px-inventory-table-preserves-readable-width-and-keyboard-horizontal-scroll');
   await panel.getByRole('combobox',{name:'目录库存供应商',exact:true}).selectOption('anthropic');
   assert(await panel.getByRole('button',{name:'手动读取目录',exact:true}).isDisabled());
   await panel.getByText('该账号目录尚无已证明只读的适配器，维护不会登录、刷新认证或调用模型。',{exact:true}).waitFor();
