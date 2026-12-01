@@ -333,7 +333,7 @@ export default function CapabilitiesPage() {
           0 会被读成「这一维得了 0 分」，而事实是「我们没有这一维的数据」。 */}
       {pareto && (
         <section className="pareto-section">
-          <h3>质量 × 速度 × 价格</h3>
+          <h3 id="pareto-comparison-title">质量 × 速度 × 价格</h3>
           <p className="capability-hint">
             三个维度互不相让时，没有哪个候选「最好」—— 只有「不被任何人全面胜过」。
             下面把每个候选的三个原始值都摊开：<strong>前沿</strong>上的候选没人能全面胜过它，
@@ -344,6 +344,7 @@ export default function CapabilitiesPage() {
             <p className="capability-hint">还没有启用中的模型可供比较。</p>
           ) : (
             <>
+              <div className="pareto-table-scroll" role="region" aria-labelledby="pareto-comparison-title" tabIndex={0}>
               <table className="pareto-table">
                 <thead>
                   <tr><th>候选</th><th>质量</th><th>旧调用窗速率</th><th>价格</th><th>结论</th></tr>
@@ -369,6 +370,7 @@ export default function CapabilitiesPage() {
                   })}
                 </tbody>
               </table>
+              </div>
               <p className="capability-hint">
                 此处仍是既有调用窗输出速率，可能含等待和本地开销，不等于供应商纯生成速率；新原生报告没有接入该前沿或评分。<strong>样本不足的显示「数据不足」而不是 0</strong> ——
                 0 在约定里表示「没有样本」，把它当成最慢会让刚接入的模型立刻被判成被支配。

@@ -3244,6 +3244,12 @@ if (require.main === module) (async () => {
         console.log("UI_FOCUS_OK: stats-model-spend; screenshots=" + output);
         return;
       }
+      if (focus === "pareto-table") {
+        await require("./pareto-table-ui.cjs").verifyParetoTable(browser, baseUrl, output, errors, fixture);
+        assert.deepEqual(errors, []);
+        console.log("UI_FOCUS_OK: pareto-table; screenshots=" + output);
+        return;
+      }
       if (focus === "stats-calibration") {
         await require("./stats-calibration-ui.cjs").verifyStatsCalibration(browser, baseUrl, output, errors, fixture);
         assert.deepEqual(errors, []);
@@ -3337,6 +3343,7 @@ if (require.main === module) (async () => {
     if (process.env.LLMGW_UI_ASSETS === "dist") {
       await require("./stats-model-spend-ui.cjs").verifyStatsModelSpend(browser, baseUrl, path.join(output, "stats-model-spend"), errors, fixture);
       await require("./stats-provider-spend-ui.cjs").verifyStatsProviderSpend(browser, baseUrl, path.join(output, "stats-provider-spend"), errors, fixture);
+      await require("./pareto-table-ui.cjs").verifyParetoTable(browser, baseUrl, path.join(output, "pareto-table"), errors, fixture);
       await require("./client-usage-table-ui.cjs").verifyClientUsageTable(browser, baseUrl, path.join(output, "client-usage-table"), errors, fixture);
     }
     await verifyAsyncPages(browser, errors);

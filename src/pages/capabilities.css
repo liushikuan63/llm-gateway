@@ -32,10 +32,20 @@
 .capability-agreeing ul { margin: 12px 0 0; padding-left: 18px; line-height: 1.9; color: var(--muted); }
 
 /* D5：三维前沿。 */
-.pareto-section { display: flex; flex-direction: column; gap: 10px; }
+.pareto-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .pareto-section h3 { font-size: 15px; margin: 0; }
 .pareto-note { font-size: 12px; color: var(--danger); margin: 0; }
-.pareto-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pareto-table-scroll { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+.pareto-table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Keep the heading and explanation stationary while all five columns remain reachable. */
+.pareto-table { width: 100%; min-width: 880px; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.pareto-table th:nth-child(1) { width: 22%; }
+.pareto-table th:nth-child(2) { width: 9%; }
+.pareto-table th:nth-child(3) { width: 25%; }
+.pareto-table th:nth-child(4) { width: 12%; }
+.pareto-table th:nth-child(5) { width: 32%; }
+.pareto-table td { overflow-wrap: anywhere; }
+.pareto-table .dominated-tag { display: inline-block; max-width: 100%; box-sizing: border-box; white-space: normal; overflow-wrap: anywhere; line-height: 1.7; }
 .pareto-table th, .pareto-table td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .pareto-table th { color: var(--muted); font-weight: 500; }
 /* 前沿与非前沿必须一眼分得开 —— 只靠「有没有 tag」用户要逐行找。 */
@@ -82,5 +92,5 @@
   .explain-input { flex-wrap: wrap; }
   .explain-input input { min-width: 0; max-width: 100%; flex: 1; }
   .explain-candidate summary { flex-wrap: wrap; overflow-wrap: anywhere; }
-  .explain-candidate, .pareto-section { min-width: 0; overflow-x: auto; }
+  .explain-candidate { min-width: 0; overflow-x: auto; }
 }
