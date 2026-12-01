@@ -24,16 +24,26 @@ export default function CatalogMaintenance({ providers, locked, onChanged }: {
   const [notice, setNotice] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const mounted = useRef(false);
+  const stateVersion = useRef(0);
   const inventoryVersion = useRef(0);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; inventoryVersion.current++; }; }, []);
-  const loadState = async (updateDraft = false) => {
-    const result = await api.catalogMaintenance();
-    if (!mounted.current) return;
-    setView(result);
-    setError(null);
-    if (updateDraft || !view) setDraft(result.settings);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; stateVersion.current++; inventoryVersion.current++; }; }, []);
+  const loadState = async (updateDraft = false, failurePrefix = "") => {
+    const version = ++stateVersion.current;
+    try {
+      const result = await api.catalogMaintenance();
+      if (!mounted.current || version !== stateVersion.current) return true;
+      setView(result);
+      setError(null);
+      if (updateDraft || !view) setDraft(result.settings);
+    } catch (cause) {
+      if (mounted.current && version === stateVersion.current) {
+        setError(`${failurePrefix}${errorText(cause)}`);
+        return false;
+      }
+    }
+    return true;
   };
-  useEffect(() => { void loadState(true).catch(cause => { if (mounted.current) setError(`目录状态读取失败：${errorText(cause)}`); }); }, []);
+  useEffect(() => { void loadState(true, "目录状态读取失败："); }, []);
   useEffect(() => {
     if (!providerId || !providers.some(p => p.id === providerId)) setProviderId(providers[0]?.id ?? "");
   }, [providers, providerId]);
@@ -55,11 +65,13 @@ export default function CatalogMaintenance({ providers, locked, onChanged }: {
   const status = view?.statuses.find(s => s.provider_id === providerId);
   const selected = providers.find(p => p.id === providerId);
   const save = async () => {
+    stateVersion.current++;
     setWorking(true); setError(null); setNotice(null);
     try {
       const result = await api.saveCatalogMaintenance(draft);
       if (!mounted.current) return;
-      setView(result); setDraft(result.settings);
+      stateVersion.current++;
+      setView(result); setDraft(result.settings); setError(null);
       setNotice("维护配置已保存。自动扫描只读取选中供应商目录，完整成功后滚动24小时再到期。");
       await onChanged();
     } catch (cause) { if (mounted.current) setError(`保存失败：${errorText(cause)}`); }
@@ -72,7 +84,8 @@ export default function CatalogMaintenance({ providers, locked, onChanged }: {
       const result = await api.scanCatalog(id);
       if (!mounted.current) return;
       setNotice(`${statuses[result.status] ?? result.status}${result.failure_kind ? `；${result.failure_kind}` : ""}${result.summary?.applied ? `：新增${result.summary.added}，自动配置${result.summary.configured}，撤销免费资格${result.summary.revoked}` : ""}`);
-      await loadState(); setRefresh(value => value + 1); await onChanged();
+      if (!await loadState(false, "扫描失败：")) return;
+      setRefresh(value => value + 1); await onChanged();
     } catch (cause) { if (mounted.current) setError(`扫描失败：${errorText(cause)}`); }
     finally { if (mounted.current) setScanning(null); }
   };
@@ -97,7 +110,7 @@ export default function CatalogMaintenance({ providers, locked, onChanged }: {
       <button type="button" disabled={!providerId || scanning !== providerId && status?.status !== "running"} onClick={() => {
         void api.cancelCatalogScan(providerId).then(cancelled => { if (mounted.current) setNotice(cancelled ? "已请求取消，本次扫描不会自动启用模型" : "本进程没有该供应商的活动扫描"); }).catch(cause => { if (mounted.current) setError(errorText(cause)); });
       }}>取消扫描</button>
-      <button type="button" onClick={() => { void loadState().catch(cause => { if (mounted.current) setError(errorText(cause)); }); setRefresh(value => value + 1); }}>刷新本地状态</button>
+      <button type="button" onClick={() => { void loadState(); setRefresh(value => value + 1); }}>刷新本地状态</button>
     </div>
     {selected?.runtime_id && <p>该账号目录尚无已证明只读的适配器，维护不会登录、刷新认证或调用模型。</p>}
     <dl className="catalog-status">
