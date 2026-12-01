@@ -499,7 +499,7 @@ function StatsContent({review,verdictOwner}: {review: ReactNode;verdictOwner:Con
 
       <div className="card table-card">
         <div className="spread" style={{ marginBottom: 10 }}>
-          <strong>Token 计数校准</strong>
+          <strong id="calibration-title">Token 计数校准</strong>
           <div className="row">
             <span className="muted" style={{ fontSize: 12 }}>比值 = 上游实际 / 本地估算，用于让上下文预算贴近真实口径</span>
             <button
@@ -529,28 +529,30 @@ function StatsContent({review,verdictOwner}: {review: ReactNode;verdictOwner:Con
         {calibrations.length === 0 ? (
           <div className="empty">还没有可用于校准的样本。发出几次成功请求后，这里会显示每个模型的估算偏差。</div>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>供应商</th>
-                <th>模型</th>
-                <th>样本</th>
-                <th>比值</th>
-                <th>最近更新</th>
-              </tr>
-            </thead>
-            <tbody>
-              {calibrations.map((row) => (
-                <tr key={`${row.provider_id}-${row.model}`}>
-                  <td>{row.provider_id}</td>
-                  <td className="mono breakable">{row.model}</td>
-                  <td>{formatNumber(row.samples)}</td>
-                  <td>{row.ratio.toFixed(2)}×</td>
-                  <td className="muted" style={{ fontSize: 11 }}>{new Date(row.updated_at).toLocaleString()}</td>
+          <div className="calibration-table-scroll" role="region" aria-labelledby="calibration-title" tabIndex={0}>
+            <table className="calibration-table">
+              <thead>
+                <tr>
+                  <th>供应商</th>
+                  <th>模型</th>
+                  <th>样本</th>
+                  <th>比值</th>
+                  <th>最近更新</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {calibrations.map((row) => (
+                  <tr key={`${row.provider_id}-${row.model}`}>
+                    <td className="breakable">{row.provider_id}</td>
+                    <td className="mono breakable">{row.model}</td>
+                    <td>{formatNumber(row.samples)}</td>
+                    <td>{row.ratio.toFixed(2)}×</td>
+                    <td className="muted" style={{ fontSize: 11 }}>{new Date(row.updated_at).toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 

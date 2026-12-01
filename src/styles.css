@@ -500,6 +500,11 @@ tbody tr:hover { background: var(--accent-soft); }
 .model-spend-scroll { max-inline-size: 100%; overflow-x: auto; scrollbar-color: var(--border-strong) transparent; }
 .model-spend-table :is(th, td):nth-child(-n + 2) { min-inline-size: 9rem; overflow-wrap: anywhere; }
 .model-spend-table :is(th, td):last-child { white-space: nowrap; }
+.calibration-table-scroll { max-inline-size: 100%; overflow-x: auto; scrollbar-color: var(--border-strong) transparent; }
+.calibration-table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.calibration-table { min-inline-size: 38rem; }
+.calibration-table :is(th, td):nth-child(-n + 2) { min-inline-size: 11rem; overflow-wrap: anywhere; }
+.calibration-table :is(th, td):nth-child(n + 3) { white-space: nowrap; }
 .audit-table-card { min-inline-size: 0; }
 .audit-table-scroll { overflow-x: auto; max-inline-size: 100%; scrollbar-color: var(--border-strong) transparent; }
 .audit-table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

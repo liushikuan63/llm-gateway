@@ -1299,8 +1299,8 @@ async function fixture({ empty = false, configFailure = false, providerFailure =
           : p);
         return { feed_models: 443, updated: [{ provider_id: "anthropic", provider: "Anthropic", alias: "claude-sonnet", prompt: 3, completion: 15, currency: "usd", tiers: 0 }], skipped_manual: 1, unmatched: [{ provider_id: "ollama", provider: "本地 Ollama", alias: "qwen-local" }], feed_url: "https://openrouter.ai/api/v1/models" };
       case "list_token_calibrations": return window.__fixtureCalibrationsCleared ? [] : [
-        { provider_id: "openrouter", model: "vendor/chat:free", samples: 12, ratio: 1.35, updated_at: "2026-09-12T01:30:00Z" },
-        { provider_id: "ollama", model: "qwen-local", samples: 3, ratio: 0.92, updated_at: "2026-09-11T22:10:00Z" },
+        { provider_id: "provider-with-a-long-calibration-identifier", model: "vendor/chat:free", samples: 12, ratio: 1.35, updated_at: "2026-09-12T01:30:00Z" },
+        { provider_id: "ollama", model: "qwen-local-with-a-long-model-identifier", samples: 3, ratio: 0.92, updated_at: "2026-09-11T22:10:00Z" },
       ];
       case "clear_token_calibrations": window.__fixtureCalibrationsCleared = true; return 2;
       case "detect_cli_tools": {
@@ -3117,7 +3117,7 @@ if (require.main === module) (async () => {
     assert.equal(process.env.LLMGW_UI_ASSETS,'dist','unsupported asset mode');
     assert.equal(new URL(baseUrl).origin,'https://llmgw-fixture.invalid','asset mode must use an isolated secure virtual origin');
   }
-  const browser = await chromium.launch({ headless: true, ...(process.env.LLMGW_BROWSER_CHANNEL ? { channel: process.env.LLMGW_BROWSER_CHANNEL } : {}) });
+  const browser = await chromium.launch({ headless: true, args: [`--log-file=${path.resolve(output, 'chromium-debug.log')}`], ...(process.env.LLMGW_BROWSER_CHANNEL ? { channel: process.env.LLMGW_BROWSER_CHANNEL } : {}) });
   if(process.env.LLMGW_UI_ASSETS){
     assert.equal(process.env.LLMGW_UI_ASSETS,'dist','unsupported asset mode');
     assert.equal(new URL(baseUrl).origin,'https://llmgw-fixture.invalid','asset mode must use an isolated secure virtual origin');
@@ -3242,6 +3242,12 @@ if (require.main === module) (async () => {
         await require("./stats-model-spend-ui.cjs").verifyStatsModelSpend(browser, baseUrl, output, errors, fixture);
         assert.deepEqual(errors, []);
         console.log("UI_FOCUS_OK: stats-model-spend; screenshots=" + output);
+        return;
+      }
+      if (focus === "stats-calibration") {
+        await require("./stats-calibration-ui.cjs").verifyStatsCalibration(browser, baseUrl, output, errors, fixture);
+        assert.deepEqual(errors, []);
+        console.log("UI_FOCUS_OK: stats-calibration; screenshots=" + output);
         return;
       }
       if(focus==='request-timing-stats') {await require('./request-timing-stats-ui.cjs').verifyRequestTimingStats(browser,baseUrl,output,errors,fixture);assert.deepEqual(errors,[]);console.log(`UI_FOCUS_OK: request-timing-stats; screenshots=${output}`);return;}
@@ -4242,6 +4248,25 @@ for (const net of [1080, 1000, 900, 820, 780, 700, 660, 620, 580, 520, 460, 420,
     const calibrationText = await calibrationCard.innerText();
     assert(calibrationText.includes("1.35×"), calibrationText);
     assert(calibrationText.includes("12"), calibrationText);
+    const calibrationRegion = calibrationCard.locator(".calibration-table-scroll");
+    assert.equal(await calibrationRegion.getAttribute("role"), "region");
+    assert.equal(await calibrationRegion.getAttribute("aria-labelledby"), "calibration-title");
+    assert.equal(await calibrationRegion.getAttribute("tabindex"), "0");
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "calibration page must not overflow at 390px");
+    await calibrationRegion.scrollIntoViewIfNeeded();
+    const calibrationOverflow = await calibrationRegion.evaluate((element) => ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }));
+    assert(calibrationOverflow.scrollWidth > calibrationOverflow.clientWidth, `calibration table must expose horizontal scrolling: ${JSON.stringify(calibrationOverflow)}`);
+    await calibrationRegion.focus();
+    assert.equal(await calibrationRegion.evaluate((element) => document.activeElement === element), true, "calibration scroll region must be keyboard focusable");
+    const calibrationBeforeKey = await calibrationRegion.evaluate((element) => element.scrollLeft);
+    await calibrationRegion.press("ArrowRight");
+    await page.waitForFunction((before) => {
+      const region = document.querySelector(".calibration-table-scroll");
+      return region && document.activeElement === region && region.scrollLeft > before;
+    }, calibrationBeforeKey, { timeout: 7000 });
+    assert((await calibrationRegion.evaluate((element) => element.scrollLeft)) > calibrationBeforeKey, "calibration scroll region must respond to keyboard horizontal scrolling");
+    await page.setViewportSize({ width: 1440, height: 1000 });
     await calibrationCard.getByRole("button", { name: "重置校准" }).click();
     assert.equal(await page.evaluate(() => window.__fixtureCalibrationsCleared === true), true);
     // 降级链展开：第一跳 429 失败、第二跳成功。
